@@ -1,0 +1,4329 @@
+---
+title: "Sheet_3"
+output: html_document
+date: "2026-11-03"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Data Preparation
+
+## 1.1 Load Required Packages
+
+The following packages are used for data manipulation, statistical modeling, machine learning, and probability calculations.
+
+```{r setup, message=FALSE, warning=FALSE}
+library(dplyr)
+library(ranger)
+library(rpart)
+library(xgboost)
+library(skellam)
+```
+
+## 1.2 Import Datasets
+
+We use the European Championship dataset for model development and evaluation.
+
+The training dataset contains tournaments from 2004 to 2020, while Euro 2024 serves as the independent test dataset.
+
+```{r import-data}
+train <- read.csv("CS2/EuroTraining.csv")
+test <- read.csv("CS2/EuroTest.csv")
+```
+
+```{r}
+model_pois <- glm(
+  Goals ~ .,
+  data = train[, c("Goals", feats)],
+  family = poisson(link = "log")
+)
+
+library(AER)
+dispersiontest(model_pois)
+
+
+mean(train$Goals)
+var(train$Goals)
+
+# Observed zero proportion
+mean(train$Goals == 0)
+
+# Expected zero proportion (single Poisson distribution)
+exp(-mean(train$Goals))
+
+# Expected zero proportion (fitted Poisson regression)
+mean(dpois(0, lambda = fitted(model_pois)))
+```
+
+## 1.3 Explore the Training Data
+
+The European Championship expanded from 16 to 24 teams in 2016.
+
+This change affects the number of matches per tournament and motivates the use of macro-averaged RMSE during cross-validation.
+
+```{r data-exploration}
+table(train$Year, train$GroupStage)
+```
+
+```{r}
+library(ggplot2)
+library(scales)
+
+# Load data
+train <- read.csv("CS2/EuroTraining.csv")
+goals <- na.omit(train$Goals)
+
+# Descriptive statistics
+lambda <- mean(goals)
+goal_var <- var(goals)
+
+# Observed and fitted Poisson probabilities
+goal_values <- 0:max(
+  max(goals),
+  qpois(0.999, lambda)
+)
+
+plot_data <- data.frame(
+  Goals = goal_values,
+  Observed = tabulate(
+    goals + 1,
+    nbins = length(goal_values)
+  ) / length(goals),
+  Poisson = dpois(goal_values, lambda)
+)
+
+# Colors
+dark_green <- "#638A12"  # 与 Key Findings 一致
+line_green <- "#385E0B"  # 深绿色拟合线
+
+# Plot
+p <- ggplot(plot_data, aes(x = Goals)) +
+  
+  geom_col(
+    aes(y = Observed),
+    fill = dark_green,
+    color = dark_green,
+    linewidth = 0.6,
+    width = 0.65
+  ) +
+  
+  geom_line(
+    aes(y = Poisson, group = 1),
+    color = line_green,
+    linewidth = 1.2
+  ) +
+  
+  geom_point(
+    aes(y = Poisson),
+    color = line_green,
+    size = 2.5
+  ) +
+  
+  scale_x_continuous(
+    breaks = goal_values,
+    expand = expansion(mult = c(0.03, 0.05))
+  ) +
+  
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    expand = expansion(mult = c(0, 0.08))
+  ) +
+  
+  labs(
+    title = "Goal Distribution at UEFA Euro",
+    subtitle = paste0(
+      "2004–2020 | Mean = ", round(lambda, 2),
+      " | Variance = ", round(goal_var, 2)
+    ),
+    x = "Goals per Team per Match",
+    y = "Proportion",
+    caption = "Bars: Observed goals | Line: Fitted Poisson distribution"
+  ) +
+  
+  theme_classic(base_size = 13) +
+  
+  theme(
+    plot.title = element_text(face = "bold", size = 15, hjust = 0.5),
+    plot.subtitle = element_text(size = 10, hjust = 0.5),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(size = 10),
+    plot.caption = element_text(size = 9, hjust = 0.5)
+  )
+
+print(p)
+print(plot_data)
+```
+
+## 1.4 Create Match Identifiers
+
+Each football match is represented by two observations, one for each competing team.
+
+We create a match identifier to associate these paired observations.
+
+```{r match-id}
+add_match_id <- function(d) {
+  d$match_id <- ceiling(seq_len(nrow(d)) / 2)
+  d
+}
+
+train <- add_match_id(train)
+test <- add_match_id(test)
+
+# Verify that adjacent rows represent the same match
+stopifnot(
+  all(train$Team[c(TRUE, FALSE)] ==
+      train$Opponent[c(FALSE, TRUE)])
+)
+
+stopifnot(
+  all(test$Team[c(TRUE, FALSE)] ==
+      test$Opponent[c(FALSE, TRUE)])
+)
+```
+
+## 1.5 Select Predictor Variables
+
+Six predictors are included in the initial models:
+
+- GroupStage
+- GDP
+- MarketValue
+- FifaRank
+- UefaPoints
+- CLPlayers
+
+```{r feature-selection}
+feats <- c(
+  "GroupStage",
+  "GDP",
+  "MarketValue",
+  "FifaRank",
+  "UefaPoints",
+  "CLPlayers"
+)
+```
+
+# 2. Cross-Validation Strategy
+
+## 2.1 Leave-One-Tournament-Out Cross-Validation
+
+Leave-One-Tournament-Out (LOTO) cross-validation uses one tournament as the validation set and all remaining tournaments as the training set.
+
+This approach is included for sensitivity analysis.
+
+```{r loto-cv}
+years <- sort(unique(train$Year))
+
+folds_loto <- lapply(years, function(y) {
+  list(
+    year = y,
+    tr = train[train$Year != y, ],
+    val = train[train$Year == y, ]
+  )
+})
+```
+
+## 2.2 Expanding-Window Cross-Validation
+
+Expanding-window cross-validation preserves the chronological order of tournaments.
+
+Only previous tournaments are used to predict a future tournament.
+
+The validation procedure consists of three folds:
+
+| Fold | Training Tournaments   | Validation Tournament |
+|------|------------------------|-----------------------|
+| 1    | 2004, 2008             | 2012                  |
+| 2    | 2004, 2008, 2012       | 2016                  |
+| 3    | 2004, 2008, 2012, 2016 | 2020                  |
+
+This strategy reflects the final prediction task of using historical tournaments to predict Euro 2024.
+
+```{r expanding-window}
+folds_roll <- lapply(years[3:5], function(y) {
+  list(
+    year = y,
+    tr = train[train$Year < y, ],
+    val = train[train$Year == y, ]
+  )
+})
+```
+
+## 2.3 Verify Cross-Validation Folds
+
+```{r check-folds}
+names(folds_loto) <- years
+
+sapply(folds_loto, function(f) {
+  c(
+    val_rows = nrow(f$val),
+    tr_rows = nrow(f$tr)
+  )
+})
+
+names(folds_roll) <- years[3:5]
+
+sapply(folds_roll, function(f) {
+  c(
+    val_rows = nrow(f$val),
+    tr_rows = nrow(f$tr)
+  )
+})
+
+```
+
+```{r}
+identical(cv_folds, folds_loto)
+identical(cv_folds, folds_roll)
+```
+
+# 3. Evaluation Protocol
+
+## 3.1 Evaluation Metrics
+
+Expanding-window cross-validation is used as the primary validation strategy.
+
+Hyperparameters are selected by minimizing Macro RMSE, which assigns equal weight to each validation tournament, regardless of the number of matches.
+
+This is particularly relevant because the UEFA European Championship expanded from 16 to 24 teams in 2016.
+
+RMSE and MAE are used to evaluate predictive performance on the held-out Euro 2024 test dataset.
+
+**Root Mean Squared Error (RMSE)**
+
+$$RMSE =
+\sqrt{
+\frac{1}{n}
+\sum_{i=1}^{n}
+(y_i-\hat{y}_i)^2
+}$$
+
+**Mean Absolute Error (MAE)**
+
+$$MAE =
+\frac{1}{n}
+\sum_{i=1}^{n}
+|y_i-\hat{y}_i|$$
+
+**Macro RMSE**
+
+$$RMSE_{macro}
+=
+\frac{1}{K}
+\sum_{k=1}^{K}
+RMSE_k$$
+
+where $K$ denotes the number of validation tournaments and $RMSE_k$ is the RMSE of tournament $k$.
+
+```{r evaluation-functions}
+rmse <- function(obs, pred) {
+  sqrt(mean((obs - pred)^2))
+}
+
+mae <- function(obs, pred) {
+  mean(abs(obs - pred))
+}
+
+# Primary cross-validation strategy
+cv_folds <- folds_roll
+```
+
+## 3.2 General Cross-Validation Function
+
+A common tuning function is implemented to ensure that all models are evaluated under the same cross-validation protocol.
+
+For each hyperparameter configuration, RMSE is calculated separately for each validation tournament.
+
+The arithmetic mean of the tournament-specific RMSE values is used as the cross-validation score.
+
+The configuration with the lowest Macro CV RMSE is selected.
+
+```{r tuning-function}
+tune <- function(folds, grid, fit_fun, pred_fun) {
+
+  results <- lapply(seq_len(nrow(grid)), function(i) {
+
+    params <- grid[i, , drop = FALSE]
+
+    fold_rmse <- sapply(folds, function(f) {
+
+      model <- fit_fun(f$tr, params)
+
+      pred <- pred_fun(model, f$val)
+
+      rmse(f$val$Goals, pred)
+    })
+
+    data.frame(
+      cv_rmse = mean(fold_rmse)
+    )
+  })
+
+  cbind(grid, do.call(rbind, results))
+}
+
+tune_cv <- function(grid, fit_fun, pred_fun) {
+  tune(cv_folds, grid, fit_fun, pred_fun)
+}
+
+select_best <- function(res) {
+  res[which.min(res$cv_rmse), , drop = FALSE]
+}
+```
+
+# 4. Baseline Model
+
+The baseline model predicts the average number of goals observed in the training dataset.
+
+It provides a reference point for evaluating whether more sophisticated models improve predictive accuracy.
+
+## 4.1 Baseline Cross-Validation
+
+For each fold, the average number of goals is calculated using only the corresponding training data.
+
+The overall cross-validation performance is evaluated using Macro RMSE.
+
+```{r baseline-cv}
+base_fold_rmse <- sapply(cv_folds, function(f) {
+
+  pred <- rep(
+    mean(f$tr$Goals),
+    nrow(f$val)
+  )
+
+  rmse(f$val$Goals, pred)
+})
+
+base_cv <- data.frame(
+  method = "Baseline",
+  cv_rmse = mean(base_fold_rmse)
+)
+
+base_cv
+```
+
+## 4.2 Baseline Test Performance
+
+The baseline prediction is calculated using the mean number of goals across all training tournaments from 2004 to 2020.
+
+Predictive performance is evaluated on the held-out Euro 2024 test dataset.
+
+```{r baseline-test}
+base_pred <- rep(
+  mean(train$Goals),
+  nrow(test)
+)
+
+base_test_metrics <- data.frame(
+  method = "Baseline",
+  rmse = rmse(test$Goals, base_pred),
+  mae  = mae(test$Goals, base_pred)
+)
+
+base_test_metrics
+```
+
+# 5. Random Forest
+
+## 5.1 Model Specification
+
+Random Forest combines multiple decision trees to predict the number of goals.
+
+The following hyperparameters are tuned:
+
+- `mtry`: Number of candidate predictors considered at each split.
+- `min.node.size`: Minimum size of terminal nodes.
+- `num.trees`: Number of trees, fixed at 500.
+
+```{r rf-functions}
+fit_rf <- function(tr, p) {
+
+  ranger(
+    Goals ~ .,
+    data = tr[, c("Goals", feats)],
+    mtry = p$mtry,
+    min.node.size = p$min.node.size,
+    num.trees = 500,
+    seed = 1
+  )
+}
+
+pred_rf <- function(m, val) {
+  predict(m, val[, feats])$predictions
+}
+```
+
+## 5.2 Hyperparameter Tuning
+
+The hyperparameter grid includes different values of `mtry` and `min.node.size`.
+
+The optimal combination is selected by minimizing macro CV RMSE.
+
+```{r rf-tuning}
+grid_rf <- expand.grid(
+  mtry = 1:length(feats),
+
+  min.node.size = c(
+    10, 20, 30, 50,
+    80, 100, 150, 200
+  )
+)
+
+res_rf <- tune_cv(
+  grid_rf,
+  fit_rf,
+  pred_rf
+)
+
+best_rf <- select_best(res_rf)
+
+best_rf
+```
+
+The optimal hyperparameters are:
+
+| Parameter      | Value    |
+|----------------|----------|
+| mtry           | 2        |
+| min.node.size  | 100      |
+| Macro CV RMSE  | 1.042443 |
+| Pooled CV RMSE | 1.049303 |
+
+## 5.3 Final Model and Test Predictions
+
+The final Random Forest model is trained using all tournaments from 2004 to 2020.
+
+The fitted model is then evaluated on Euro 2024.
+
+```{r rf-test}
+final_rf <- fit_rf(train, best_rf)
+
+pred_test_rf <- pred_rf(final_rf, test)
+
+rmse(test$Goals, pred_test_rf)
+
+mae(test$Goals, pred_test_rf)
+```
+
+The test results are:
+
+| Metric    | Value    |
+|-----------|----------|
+| Test RMSE | 0.979889 |
+| Test MAE  | 0.762601 |
+
+# 6. Classification and Regression Trees (CART)
+
+## 6.1 Model Specification
+
+Two CART models are considered:
+
+1.  ANOVA regression tree
+2.  Poisson regression tree
+
+Both models use the same hyperparameter grid and cross-validation procedure.
+
+```{r cart-functions}
+make_fit_cart <- function(method) {
+
+  function(tr, p) {
+
+    rpart(
+      Goals ~ .,
+
+      data = tr[, c("Goals", feats)],
+
+      method = method,
+
+      control = rpart.control(
+        cp = p$cp,
+        minsplit = p$minsplit,
+        maxdepth = p$maxdepth
+      )
+    )
+  }
+}
+
+fit_cart_anova <- make_fit_cart("anova")
+
+fit_cart_pois <- make_fit_cart("poisson")
+
+pred_cart <- function(m, val) {
+  predict(
+    m,
+    newdata = val[, feats]
+  )
+}
+```
+
+## 6.2 Hyperparameter Tuning
+
+Three hyperparameters are tuned:
+
+- `cp`: Complexity parameter controlling tree pruning.
+- `minsplit`: Minimum number of observations required to attempt a split.
+- `maxdepth`: Maximum depth of the decision tree.
+
+```{r cart-tuning}
+grid_cart <- expand.grid(
+
+  cp = c(
+    0, 0.001, 0.005,
+    0.01, 0.02, 0.05
+  ),
+
+  minsplit = c(
+    2, 5, 10, 20, 40
+  ),
+
+  maxdepth = c(
+    1, 2, 3, 5, 7, 10, 15
+  )
+)
+
+res_cart_anova <- tune_cv(
+  grid_cart,
+  fit_cart_anova,
+  pred_cart
+)
+
+res_cart_pois <- tune_cv(
+  grid_cart,
+  fit_cart_pois,
+  pred_cart
+)
+
+best_cart_anova <- select_best(res_cart_anova)
+
+best_cart_pois <- select_best(res_cart_pois)
+
+rbind(
+  anova = best_cart_anova,
+  poisson = best_cart_pois
+)
+```
+
+The optimal configurations are:
+
+| Model        | cp  | minsplit | maxdepth | CV RMSE  |
+|--------------|-----|----------|----------|----------|
+| CART ANOVA   | 0   | 20       | 2        | 1.047038 |
+| CART Poisson | 0   | 20       | 2        | 1.047545 |
+
+## 6.3 Final Models and Test Performance
+
+```{r cart-test}
+final_cart_anova <- fit_cart_anova(
+  train,
+  best_cart_anova
+)
+
+final_cart_pois <- fit_cart_pois(
+  train,
+  best_cart_pois
+)
+
+p_anova <- pred_cart(
+  final_cart_anova,
+  test
+)
+
+p_pois <- pred_cart(
+  final_cart_pois,
+  test
+)
+
+data.frame(
+  method = c("anova", "poisson"),
+
+  rmse = c(
+    rmse(test$Goals, p_anova),
+    rmse(test$Goals, p_pois)
+  ),
+
+  mae = c(
+    mae(test$Goals, p_anova),
+    mae(test$Goals, p_pois)
+  )
+)
+```
+
+The test results are:
+
+| Model        | Test RMSE | Test MAE |
+|--------------|-----------|----------|
+| CART ANOVA   | 1.008311  | 0.782869 |
+| CART Poisson | 0.997786  | 0.755411 |
+
+# 7. Poisson Regression
+
+## 7.1 Model Specification
+
+Poisson regression is used to model the number of goals scored by each team in a match. Since the response variable is a non-negative integer, the Poisson generalized linear model (GLM) provides a natural starting point for count data.
+
+Let $Y_i$ denote the number of goals scored in observation $i$. The model assumes:
+
+$$Y_i \mid X_i \sim \operatorname{Poisson}(\lambda_i),$$
+
+where $\lambda_i$ is the conditional expected number of goals.
+
+Using a log-link function, the conditional mean is modeled as:
+
+$$\log(\lambda_i)
+=
+\beta_0 + \sum_{j=1}^{p}\beta_j X_{ij}.$$
+
+Equivalently,
+
+$$\lambda_i
+=
+\exp\left(
+\beta_0 + \sum_{j=1}^{p}\beta_j X_{ij}
+\right).$$
+
+The predictors include differences in GDP, market value, FIFA ranking, UEFA points, and the number of Champions League players, together with a group-stage indicator.
+
+The Poisson distribution assumes equality between the conditional mean and conditional variance:
+
+$$E(Y_i \mid X_i)
+=
+\operatorname{Var}(Y_i \mid X_i)
+=
+\lambda_i.$$
+
+This equidispersion assumption provides a useful reference for assessing the appropriateness of the Poisson model for goal-count data.
+
+## 7.2 Standard Poisson GLM
+
+### Cross-Validation Performance
+
+The standard Poisson GLM is evaluated using the same expanding-window cross-validation strategy as the other predictive models.
+
+This approach preserves the chronological ordering of tournaments, with models trained on earlier tournaments and validated on subsequent tournaments.
+
+Macro CV RMSE is used as the primary evaluation metric, assigning equal weight to each validation tournament. Pooled CV RMSE is additionally reported as a complementary performance measure.
+
+```{r poisson-cv}
+fit_pois_glm <- function(tr, p) {
+
+  glm(
+    Goals ~ .,
+    data = tr[, c("Goals", feats)],
+    family = poisson
+  )
+}
+
+pred_pois_glm <- function(m, val) {
+
+  predict(
+    m,
+    val[, feats],
+    type = "response"
+  )
+}
+
+res_pois <- tune_cv(
+  data.frame(model = "Poisson"),
+  fit_pois_glm,
+  pred_pois_glm
+)
+
+res_pois
+```
+
+The standard Poisson GLM serves as the unpenalized reference model for assessing the predictive benefits of regularization.
+
+## 7.3 Regularized Poisson Regression
+
+### Penalized Objective Function
+
+Regularized Poisson regression is investigated as an extension of the standard Poisson GLM to determine whether coefficient shrinkage improves out-of-sample predictive performance.
+
+Regularization penalizes large regression coefficients and may reduce overfitting, particularly when predictors are correlated.
+
+The penalized objective function is defined as:
+
+$$\min_{\beta_0,\boldsymbol{\beta}}
+\left\{
+-\frac{1}{n}\ell(\beta_0,\boldsymbol{\beta})
++
+\lambda
+\left[
+\frac{1-\alpha}{2}
+\sum_{j=1}^{p}\beta_j^2
++
+\alpha
+\sum_{j=1}^{p}|\beta_j|
+\right]
+\right\}.$$
+
+Here,
+
+- $\ell$: Poisson log-likelihood.
+- $n$: Number of training observations.
+- $\alpha$: Mixing parameter controlling the type of regularization.
+- $\lambda$: Penalty parameter controlling the overall strength of regularization.
+
+Three regularization approaches are considered:
+
+- **Ridge (**$\alpha=0$): Applies an L2 penalty that shrinks coefficients toward zero.
+
+- **Lasso (**$\alpha=1$): Applies an L1 penalty that can set some coefficients exactly to zero.
+
+- **Elastic Net (**$0<\alpha<1$): Combines L1 and L2 penalties.
+
+The intercept $\beta_0$ is not penalized. When $\lambda=0$, the objective function reduces to that of the standard Poisson GLM.
+
+In the implementation, the penalty is applied to coefficients associated with internally standardized predictors.
+
+### Hyperparameter Optimization
+
+To ensure consistency with the other predictive models, regularized Poisson regression is evaluated using expanding-window cross-validation.
+
+Both $\alpha$ and $\lambda$ are optimized through grid search using Macro CV RMSE as the selection criterion.
+
+Five values of $\alpha$ and 30 logarithmically spaced values of $\lambda$ are considered, resulting in 150 hyperparameter combinations.
+
+Predictors are standardized internally using only the corresponding training fold.
+
+```{r poisson-reg-grid}
+library(glmnet)
+
+# Define the hyperparameter grid
+lambda_grid <- 10^seq(-6, 1, length.out = 30)
+
+grid_pois_reg <- expand.grid(
+  alpha = c(0, 0.25, 0.5, 0.75, 1),
+  lambda = lambda_grid
+)
+
+nrow(grid_pois_reg)
+```
+
+```{r poisson-reg-functions}
+# Model fitting function
+fit_pois_reg <- function(tr, p) {
+
+  x_tr <- as.matrix(tr[, feats])
+  y_tr <- tr$Goals
+
+  fit <- glmnet(
+    x = x_tr,
+    y = y_tr,
+    family = "poisson",
+    alpha = p$alpha,
+    lambda = sort(lambda_grid, decreasing = TRUE),
+    standardize = TRUE
+  )
+
+  list(
+    fit = fit,
+    lambda = p$lambda
+  )
+}
+
+# Prediction function
+pred_pois_reg <- function(m, val) {
+
+  x_val <- as.matrix(val[, feats])
+
+  as.numeric(
+    predict(
+      m$fit,
+      newx = x_val,
+      s = m$lambda,
+      type = "response"
+    )
+  )
+}
+```
+
+```{r poisson-reg-cv}
+# Expanding-window cross-validation
+res_pois_reg <- tune_cv(
+  grid_pois_reg,
+  fit_pois_reg,
+  pred_pois_reg
+)
+
+# Select the optimal hyperparameter combination
+best_pois_reg <- res_pois_reg %>%
+  arrange(cv_rmse) %>%
+  slice(1)
+
+best_pois_reg
+```
+
+The optimal hyperparameter configuration is selected exclusively based on cross-validation performance, without using the held-out Euro 2024 test dataset.
+
+### Cross-Validation Results
+
+To examine the performance of different regularization approaches, the best configuration for each value of $\alpha$ is identified.
+
+```{r poisson-reg-by-alpha}
+best_by_alpha <- res_pois_reg %>%
+  group_by(alpha) %>%
+  slice_min(
+    order_by = cv_rmse,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    Penalty = case_when(
+      alpha == 0 ~ "Ridge",
+      alpha == 1 ~ "Lasso",
+      TRUE ~ "Elastic Net"
+    )
+  ) %>%
+  select(
+    Penalty,
+    alpha,
+    lambda,
+    cv_rmse,
+    pooled_rmse
+  ) %>%
+  arrange(cv_rmse)
+
+best_by_alpha
+```
+
+The cross-validation performance of the optimal regularized Poisson model is compared with that of the standard Poisson GLM.
+
+```{r poisson-cv-comparison}
+pois_cv_comparison <- data.frame(
+  Model = c(
+    "Poisson GLM",
+    "Regularized Poisson"
+  ),
+  Macro_CV_RMSE = c(
+    res_pois$cv_rmse,
+    best_pois_reg$cv_rmse
+  ),
+  Pooled_CV_RMSE = c(
+    res_pois$pooled_rmse,
+    best_pois_reg$pooled_rmse
+  )
+)
+
+pois_cv_comparison
+```
+
+The optimal hyperparameter configuration corresponds to an Elastic Net penalty with:
+
+$$\alpha^* = 0.75,
+\qquad
+\lambda^* = 0.02212.$$
+
+The regularized Poisson model achieves a Macro CV RMSE of 1.0367 and a Pooled CV RMSE of 1.0432.
+
+Compared with the standard Poisson GLM, regularization reduces the Macro CV RMSE by approximately 0.75%, suggesting a modest improvement in validation performance.
+
+Whether this improvement generalizes to unseen tournaments is subsequently assessed using the held-out Euro 2024 test dataset.
+
+## 7.4 Final Model and Test Evaluation
+
+Following cross-validation and hyperparameter optimization, both Poisson models are fitted using the complete training dataset and evaluated on the held-out UEFA Euro 2024 test dataset.
+
+Predictive performance is assessed using three evaluation metrics:
+
+- **RMSE:** Measures prediction error, with greater sensitivity to large errors.
+
+- **MAE:** Measures the average absolute prediction error.
+
+- **Mean Poisson deviance:** Evaluates predictive performance using a loss function appropriate for count data.
+
+### Standard Poisson GLM
+
+The standard Poisson GLM is fitted without any regularization penalty.
+
+```{r poisson-test}
+# Fit the standard Poisson GLM
+fit_pois <- glm(
+  Goals ~ .,
+  data = train[, c("Goals", feats)],
+  family = poisson
+)
+
+# Generate test predictions
+pred_test_pois <- predict(
+  fit_pois,
+  test[, feats],
+  type = "response"
+)
+
+# Define mean Poisson deviance
+dev_pois <- function(y, mu) {
+
+  term <- numeric(length(y))
+  positive <- y > 0
+
+  term[positive] <- y[positive] *
+    log(y[positive] / mu[positive])
+
+  2 * mean(term - (y - mu))
+}
+```
+
+### Regularized Poisson Model
+
+Using the optimal hyperparameters selected through expanding-window cross-validation, the regularized Poisson model is fitted on the complete training dataset.
+
+```{r poisson-reg-test}
+# Fit the optimal regularized Poisson model
+fit_final_pois_reg <- fit_pois_reg(
+  train,
+  best_pois_reg
+)
+
+# Generate test predictions
+pred_test_pois_reg <- pred_pois_reg(
+  fit_final_pois_reg,
+  test
+)
+```
+
+### Baseline Comparison
+
+A simple mean-based baseline is used to assess whether the Poisson models provide additional predictive value.
+
+The baseline predicts the average number of goals in the training dataset for every observation in the test dataset:
+
+$$\hat{Y}_{i}^{\text{baseline}}
+=
+\bar{Y}_{\text{train}}.$$
+
+```{r poisson-baseline}
+# Calculate the training-set mean
+mu0 <- mean(train$Goals)
+
+# Generate constant baseline predictions
+pred_base <- rep(
+  mu0,
+  nrow(test)
+)
+```
+
+### Test Performance Comparison
+
+The standard Poisson GLM, regularized Poisson model, and mean-based baseline are compared using RMSE, MAE, and mean Poisson deviance.
+
+```{r poisson-comparison}
+pois_comparison <- data.frame(
+  Model = c(
+    "Baseline",
+    "Poisson GLM",
+    "Regularized Poisson"
+  ),
+
+  RMSE = c(
+    rmse(test$Goals, pred_base),
+    rmse(test$Goals, pred_test_pois),
+    rmse(test$Goals, pred_test_pois_reg)
+  ),
+
+  MAE = c(
+    mae(test$Goals, pred_base),
+    mae(test$Goals, pred_test_pois),
+    mae(test$Goals, pred_test_pois_reg)
+  ),
+
+  Deviance = c(
+    dev_pois(test$Goals, pred_base),
+    dev_pois(test$Goals, pred_test_pois),
+    dev_pois(test$Goals, pred_test_pois_reg)
+  )
+)
+
+pois_comparison
+```
+
+To quantify the contribution of regularization, the relative reduction in prediction error is calculated for each evaluation metric.
+
+```{r poisson-relative-improvement}
+metrics <- c("RMSE", "MAE", "Deviance")
+
+standard_metrics <- unlist(
+  pois_comparison[2, metrics],
+  use.names = FALSE
+)
+
+regularized_metrics <- unlist(
+  pois_comparison[3, metrics],
+  use.names = FALSE
+)
+
+pois_improvement <- data.frame(
+  Metric = metrics,
+  Standard_Poisson = standard_metrics,
+  Regularized_Poisson = regularized_metrics,
+  Improvement_Percent = 100 *
+    (standard_metrics - regularized_metrics) /
+    standard_metrics
+)
+
+pois_improvement
+```
+
+Both Poisson models outperform the mean-based baseline across all three evaluation metrics, indicating that the selected predictors provide useful information for predicting goal counts.
+
+The regularized Poisson model achieves the lowest observed RMSE, MAE, and mean Poisson deviance among the three models.
+
+In particular, the test RMSE decreases from 0.9529 to 0.9512, corresponding to a relative improvement of approximately 0.18%.
+
+Although the direction of improvement is consistent with the cross-validation results, its magnitude is relatively small.
+
+These results suggest that regularization provides limited additional predictive benefits over the standard Poisson GLM. The statistical significance of the observed improvement remains to be assessed.
+
+## 7.5 Model Interpretation
+
+### Coefficient Shrinkage and Variable Selection
+
+In addition to predictive performance, the effect of regularization on model complexity is examined by comparing the estimated coefficients of the standard Poisson GLM and the regularized Poisson model.
+
+```{r poisson-coef-comparison}
+# Extract standard Poisson coefficients
+coef_standard <- coef(fit_pois)
+
+# Extract regularized Poisson coefficients
+coef_regularized <- as.matrix(
+  coef(
+    fit_final_pois_reg$fit,
+    s = best_pois_reg$lambda
+  )
+)
+
+# Compare coefficients
+coef_comparison <- data.frame(
+  Feature = names(coef_standard),
+
+  Standard_Poisson = as.numeric(
+    coef_standard
+  ),
+
+  Regularized_Poisson = as.numeric(
+    coef_regularized[names(coef_standard), 1]
+  )
+)
+
+coef_comparison
+```
+
+To quantify the extent of coefficient shrinkage, the percentage reduction in absolute coefficient magnitude is calculated for each predictor.
+
+The intercept is excluded because it is not directly penalized.
+
+```{r poisson-coef-shrinkage}
+coef_shrinkage <- coef_comparison %>%
+  filter(Feature != "(Intercept)") %>%
+  mutate(
+    Shrinkage_Percent = if_else(
+      abs(Standard_Poisson) > 0,
+      100 * (
+        1 - abs(Regularized_Poisson) /
+          abs(Standard_Poisson)
+      ),
+      NA_real_
+    ),
+
+    Selected = Regularized_Poisson != 0
+  ) %>%
+  arrange(desc(Shrinkage_Percent))
+
+coef_shrinkage
+```
+
+```{r poisson-shrinkage-plot, fig.width=7, fig.height=4}
+library(ggplot2)
+
+ggplot(
+  coef_shrinkage,
+  aes(
+    x = reorder(Feature, Shrinkage_Percent),
+    y = Shrinkage_Percent,
+    fill = Selected
+  )
+) +
+  geom_col(width = 0.65) +
+  geom_text(
+    aes(
+      label = sprintf(
+        "%.1f%%",
+        Shrinkage_Percent
+      )
+    ),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.02, 0.15))
+  ) +
+  scale_fill_manual(
+    values = c(
+      "TRUE" = "#4682B4",
+      "FALSE" = "#D95F02"
+    ),
+    labels = c(
+      "TRUE" = "Retained",
+      "FALSE" = "Excluded"
+    )
+  ) +
+  labs(
+    title = "Coefficient Shrinkage under Elastic Net",
+    x = NULL,
+    y = "Reduction in coefficient magnitude (%)",
+    fill = "Predictor status"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    panel.grid.major.y = element_blank()
+  )
+```
+
+The Elastic Net penalty reduces the absolute magnitudes of all predictor coefficients compared with the standard Poisson GLM.
+
+In particular, the coefficient of `UefaPoints` is shrunk exactly to zero:
+
+$$\hat{\beta}_{\text{UefaPoints}} = 0.$$
+
+This demonstrates the variable selection capability of Elastic Net.
+
+The coefficient of `GroupStage` experiences a substantial reduction of approximately 66.8%, while the remaining predictors retain their original coefficient signs and experience more moderate shrinkage.
+
+As a result, the regularized Poisson model retains five instead of six active predictors while achieving slightly better predictive performance in both cross-validation and the held-out test dataset.
+
+The percentage reductions describe changes in individual coefficients and should not be interpreted as a ranking of predictor importance.
+
+### Predictor Correlation and Information Redundancy
+
+To investigate whether the exclusion of `UefaPoints` is associated with information redundancy, Pearson correlations between the predictors are examined using the training dataset.
+
+```{r poisson-correlation, fig.width=7, fig.height=6}
+library(corrplot)
+
+cor_matrix <- cor(
+  train[, feats],
+  use = "pairwise.complete.obs"
+)
+
+corrplot(
+  cor_matrix,
+  method = "color",
+  type = "upper",
+  order = "original",
+  addCoef.col = "black",
+  number.cex = 0.8,
+  tl.col = "black",
+  tl.srt = 45,
+  diag = FALSE,
+  col = colorRampPalette(
+    c("#B2182B", "white", "#2166AC")
+  )(200)
+)
+```
+
+The correlation analysis reveals substantial correlations between several team-strength indicators.
+
+In particular:
+
+- `UefaPoints` and `MarketValue`: 0.808.
+- `UefaPoints` and `CLPlayers`: 0.716.
+- `MarketValue` and `FifaRank`: -0.719.
+
+These correlations suggest potential information redundancy among the team-strength indicators.
+
+This provides a plausible explanation for why Elastic Net shrinks the coefficient of `UefaPoints` to zero while retaining other predictors.
+
+Furthermore, the correlations between `GroupStage` and the remaining predictors are approximately zero. This is consistent with the paired structure of the dataset, in which team-difference predictors have opposite signs within each match, while the group-stage indicator remains unchanged.
+
+However, correlation alone does not establish that information redundancy is the sole reason for the exclusion of `UefaPoints`. Its zero coefficient does not necessarily imply that it has no predictive value in other model specifications.
+
+## 7.6 Summary of Findings
+
+The main findings from the Poisson regression analysis are summarized as follows:
+
+- **Predictive value:** Both Poisson models outperform the mean-based baseline on the held-out Euro 2024 test dataset.
+
+- **Optimal regularization:** Elastic Net achieves the lowest Macro CV RMSE among the investigated regularization configurations, with $\alpha=0.75$ and $\lambda=0.02212$.
+
+- **Cross-validation performance:** Regularization reduces the Macro CV RMSE by approximately 0.75%.
+
+- **Test performance:** Regularization reduces the test RMSE by approximately 0.18%, with similarly small improvements in MAE and mean Poisson deviance.
+
+- **Variable selection:** The coefficient of `UefaPoints` is shrunk to zero, reducing the number of active predictors from six to five.
+
+- **Information redundancy:** Strong correlations between several team-strength indicators suggest potential redundancy among predictors.
+
+Overall, regularized Poisson regression achieves comparable or slightly better predictive performance with fewer active predictors.
+
+Its main advantage in this analysis is improved model parsimony rather than a substantial improvement in predictive accuracy.
+
+Although regularization provides marginal improvements in predictive performance and reduces model complexity, the statistical significance of these improvements is assessed in the subsequent bootstrap analysis.
+
+# 8. Gradient Boosting (XGBoost)
+
+## 8.1 Model Specification
+
+XGBoost is used to investigate whether gradient boosting can improve goal predictions.
+
+Two objective functions are considered:
+
+1.  `count:poisson`: Poisson loss for count data.
+2.  `reg:squarederror`: Squared error loss for regression.
+
+The hyperparameters are selected using expanding-window cross-validation and macro RMSE.
+
+```{r xgb-grid}
+# Verify that all predictors are numeric
+
+stopifnot(
+  all(sapply(train[, feats], is.numeric))
+)
+
+grid_xgb <- expand.grid(
+
+  eta = c(0.01, 0.05, 0.1),
+
+  max_depth = c(2, 3, 4),
+
+  min_child_weight = c(1, 5),
+
+  subsample = c(0.7, 1),
+
+  colsample_bytree = c(0.7, 1)
+)
+```
+
+## 8.2 Hyperparameter Tuning Function
+
+For each hyperparameter combination:
+
+1.  Train a model within each expanding-window validation fold.
+2.  Record validation RMSE after every boosting round.
+3.  Calculate Macro RMSE across validation folds.
+4.  Select the number of boosting rounds minimizing Macro RMSE.
+
+```{r xgb-tuning-function}
+tune_xgb <- function(
+    folds,
+    grid,
+    objective,
+    max_rounds = 1000
+) {
+
+  out <- lapply(seq_len(nrow(grid)), function(i) {
+
+    p <- grid[i, , drop = FALSE]
+
+    per_fold <- lapply(folds, function(f) {
+
+      dtr <- xgb.DMatrix(
+        as.matrix(f$tr[, feats]),
+        label = f$tr$Goals
+      )
+
+      dva <- xgb.DMatrix(
+        as.matrix(f$val[, feats]),
+        label = f$val$Goals
+      )
+
+      set.seed(1)
+
+      fit <- xgb.train(
+
+        params = list(
+          objective = objective,
+          eval_metric = "rmse",
+
+          eta = p$eta,
+          max_depth = p$max_depth,
+          min_child_weight = p$min_child_weight,
+          subsample = p$subsample,
+          colsample_bytree = p$colsample_bytree,
+
+          seed = 1
+        ),
+
+        data = dtr,
+        nrounds = max_rounds,
+        evals = list(valid = dva),
+        verbose = 0
+      )
+
+      attributes(fit)$evaluation_log$valid_rmse
+    })
+
+    rmse_mat <- do.call(cbind, per_fold)
+
+    macro <- rowMeans(rmse_mat)
+
+    r <- which.min(macro)
+
+    data.frame(
+      nrounds = r,
+      cv_rmse = macro[r]
+    )
+  })
+
+  cbind(
+    grid,
+    do.call(rbind, out)
+  )
+}
+```
+
+## 8.3 Model Training Function
+
+The following function performs hyperparameter tuning, trains the final model on all available training observations, and generates predictions for Euro 2024.
+
+```{r xgb-training-function}
+run_xgb <- function(objective) {
+
+  res <- tune_xgb(
+    folds_roll,
+    grid_xgb,
+    objective
+  )
+
+  best <- select_best(res)
+
+  fit <- xgb.train(
+
+    params = list(
+      objective = objective,
+
+      eta = best$eta,
+      max_depth = best$max_depth,
+      min_child_weight = best$min_child_weight,
+      subsample = best$subsample,
+      colsample_bytree = best$colsample_bytree,
+
+      seed = 1
+    ),
+
+    data = xgb.DMatrix(
+      as.matrix(train[, feats]),
+      label = train$Goals
+    ),
+
+    nrounds = best$nrounds,
+
+    verbose = 0
+  )
+
+  list(
+    res = res,
+    best = best,
+    fit = fit,
+
+    pred = predict(
+      fit,
+      as.matrix(test[, feats])
+    )
+  )
+}
+```
+
+## 8.4 Train and Compare XGBoost Models
+
+```{r xgb-models}
+xgb_pois <- run_xgb("count:poisson")
+
+xgb_sq <- run_xgb("reg:squarederror")
+
+rbind(
+  poisson = xgb_pois$best,
+  squared = xgb_sq$best
+)
+
+xgb_comparison <- data.frame(
+
+  Objective = c(
+    "Poisson",
+    "Squared Error"
+  ),
+
+  CV_Macro_RMSE = c(
+    xgb_pois$best$cv_rmse,
+    xgb_sq$best$cv_rmse
+  ),
+
+  Test_RMSE = c(
+    rmse(test$Goals, xgb_pois$pred),
+    rmse(test$Goals, xgb_sq$pred)
+  ),
+
+  Test_MAE = c(
+    mae(test$Goals, xgb_pois$pred),
+    mae(test$Goals, xgb_sq$pred)
+  )
+)
+
+print(xgb_comparison)
+```
+
+## 8.5 Variable Importance
+
+Variable importance is extracted from the final XGBoost model using the Poisson objective.
+
+```{r xgb-importance}
+imp <- xgb.importance(
+  feature_names = feats,
+  model = xgb_pois$fit
+)
+
+print(head(imp, 10))
+
+xgb.plot.importance(
+  imp,
+  top_n = 10
+)
+```
+
+MarketValue is the most important predictor in the XGBoost model, followed by FifaRank and GDP. Together, these three variables account for approximately 72% of the total gain.
+
+In contrast, GroupStage contributes less than 1% of the total gain, suggesting that the model relies only weakly on tournament stage when predicting goals.
+
+However, these importance measures reflect the model's internal predictive structure rather than causal effects or statistical significance.
+
+# 9. Neural Network
+
+## 9.1 Model Specification
+
+A feedforward neural network is used to investigate whether nonlinear relationships between team characteristics and the number of goals can improve predictive performance.
+
+The model is implemented using the `nnet` package with a single hidden layer and a linear output layer (`linout = TRUE`), making it suitable for regression.
+
+Since neural networks are sensitive to predictor scales and random initialization, two strategies are applied:
+
+1.  **Feature standardization:** Numerical predictors are standardized using the mean and standard deviation calculated exclusively from the corresponding training fold.
+2.  **Multiple random initializations:** For each hyperparameter configuration, five neural networks are fitted with different random seeds, and their predictions are averaged.
+
+Negative predictions are truncated at zero because the number of goals cannot be negative.
+
+```{r nn-functions}
+library(nnet)
+
+# Construct the design matrix
+make_design <- function(d, xlev = NULL) {
+
+  mf <- model.frame(
+    ~ .,
+    data = d[, feats],
+    xlev = xlev
+  )
+
+  list(
+    X = model.matrix(
+      attr(mf, "terms"), mf
+    )[, -1, drop = FALSE],
+
+    xlev = .getXlevels(
+      attr(mf, "terms"), mf
+    )
+  )
+}
+
+# Fit neural network ensemble
+fit_nn <- function(tr, p) {
+
+  des <- make_design(tr)
+
+  mu <- colMeans(des$X)
+
+  sdv <- apply(des$X, 2, sd)
+  sdv[sdv == 0] <- 1
+
+  Xs <- scale(
+    des$X,
+    center = mu,
+    scale = sdv
+  )
+
+  fits <- lapply(
+    seq_len(p$nrep),
+    function(i) {
+
+      set.seed(2026 + i)
+
+      nnet(
+        x = Xs,
+        y = tr$Goals,
+        size = p$size,
+        decay = p$decay,
+        linout = TRUE,
+        maxit = p$maxit,
+        MaxNWts = 1e5,
+        trace = FALSE
+      )
+    }
+  )
+
+  list(
+    fits = fits,
+    mu = mu,
+    sdv = sdv,
+    xlev = des$xlev
+  )
+}
+
+# Predict goals
+pred_nn <- function(m, val) {
+
+  X <- make_design(
+    val,
+    xlev = m$xlev
+  )$X
+
+  Xs <- scale(
+    X,
+    center = m$mu,
+    scale = m$sdv
+  )
+
+  p <- rowMeans(
+    sapply(
+      m$fits,
+      function(f) predict(f, Xs)
+    )
+  )
+
+  pmax(p, 0)
+}
+```
+
+## 9.2 Hyperparameter Tuning
+
+Three hyperparameters are considered:
+
+- `size`: Number of neurons in the hidden layer.
+- `decay`: Weight decay regularization to reduce overfitting.
+- `maxit`: Maximum number of training iterations.
+
+The number of random initializations is fixed at five.
+
+Hyperparameter tuning follows the same expanding-window cross-validation procedure used for the previous models. The configuration minimizing Macro CV RMSE is selected.
+
+```{r nn-tuning}
+grid_nn <- expand.grid(
+  size = c(3, 5, 8, 12, 20, 30, 40),
+  decay = c(0.001, 0.01, 0.1, 1, 3, 10),
+  maxit = 500,
+  nrep = 5
+)
+
+res_nn <- tune_cv(
+  grid_nn,
+  fit_nn,
+  pred_nn
+)
+
+best_nn <- select_best(res_nn)
+
+best_nn
+```
+
+### Cross-validation Results
+
+```{r nn-cv-results}
+# Display configurations ranked by CV performance
+res_nn %>%
+  arrange(cv_rmse) %>%
+  select(size, decay, maxit, nrep, cv_rmse) %>%
+  head(10)
+```
+
+The selected hyperparameters are used to refit the neural network on the complete training dataset.
+
+## 9.3 Final Model and Test Performance
+
+The final neural network ensemble is trained on all available tournaments from 2004 to 2020 and evaluated on the held-out UEFA Euro 2024 dataset.
+
+```{r nn-final}
+final_nn <- fit_nn(
+  train,
+  best_nn
+)
+
+p_nn <- pred_nn(
+  final_nn,
+  test
+)
+
+nn_test_metrics <- data.frame(
+  method = "nn",
+  rmse = rmse(test$Goals, p_nn),
+  mae = mae(test$Goals, p_nn)
+)
+
+nn_test_metrics
+```
+
+## 9.4 Observed vs. Predicted Goals
+
+The following plot compares observed goals with the predictions generated by the neural network ensemble.
+
+```{r nn-plot, fig.width=7, fig.height=5}
+library(ggplot2)
+
+nn_plot_data <- data.frame(
+  Observed = test$Goals,
+  Predicted = as.numeric(p_nn)
+)
+
+ggplot(nn_plot_data,
+       aes(x = Observed, y = Predicted)) +
+  geom_jitter(
+    width = 0.08,
+    height = 0,
+    alpha = 0.5
+  ) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    linetype = "dashed"
+  ) +
+  labs(
+    title = "Neural Network: Observed vs. Predicted Goals",
+    x = "Observed Goals",
+    y = "Predicted Goals"
+  ) +
+  theme_minimal()
+```
+
+The test RMSE and MAE are used to assess the predictive performance of the neural network. Its performance will be compared with the other models in the final model comparison.
+
+# 10. Model Comparison
+
+## 10.1 Comparison of Predictive Performance
+
+All models are compared using three evaluation metrics:
+
+- Macro CV RMSE
+- Test RMSE
+- Test MAE
+
+Macro CV RMSE is used as the primary model selection criterion under expanding-window cross-validation.
+
+All models are evaluated on the same Euro 2024 test dataset, which is excluded from model training and hyperparameter tuning.
+
+The comparison includes the baseline, standard and regularized Poisson regression, regression trees, random forest, XGBoost, and neural networks.
+
+```{r model-comparison}
+model_comparison <- data.frame(
+
+  Model = c(
+    "Baseline",
+    "Poisson GLM",
+    "Regularized Poisson",
+    "CART (ANOVA)",
+    "CART (Poisson)",
+    "Random Forest",
+    "XGBoost (Poisson)",
+    "XGBoost (Squared)",
+    "Neural Network"
+  ),
+
+  Macro_CV_RMSE = c(
+    base_cv$cv_rmse,
+    res_pois$cv_rmse,
+    best_pois_reg$cv_rmse,
+    best_cart_anova$cv_rmse,
+    best_cart_pois$cv_rmse,
+    best_rf$cv_rmse,
+    xgb_pois$best$cv_rmse,
+    xgb_sq$best$cv_rmse,
+    best_nn$cv_rmse
+  ),
+
+  Test_RMSE = c(
+    rmse(test$Goals, base_pred),
+    rmse(test$Goals, pred_test_pois),
+    rmse(test$Goals, pred_test_pois_reg),
+    rmse(test$Goals, p_anova),
+    rmse(test$Goals, p_pois),
+    rmse(test$Goals, pred_test_rf),
+    rmse(test$Goals, xgb_pois$pred),
+    rmse(test$Goals, xgb_sq$pred),
+    rmse(test$Goals, p_nn)
+  ),
+
+  Test_MAE = c(
+    mae(test$Goals, base_pred),
+    mae(test$Goals, pred_test_pois),
+    mae(test$Goals, pred_test_pois_reg),
+    mae(test$Goals, p_anova),
+    mae(test$Goals, p_pois),
+    mae(test$Goals, pred_test_rf),
+    mae(test$Goals, xgb_pois$pred),
+    mae(test$Goals, xgb_sq$pred),
+    mae(test$Goals, p_nn)
+  )
+)
+
+model_comparison <- model_comparison %>%
+  arrange(Macro_CV_RMSE)
+
+print(model_comparison)
+```
+
+# 11. Bootstrap Analysis of Goal Predictions
+
+## 11.1 Motivation
+
+The Euro 2024 test dataset contains a relatively small number of matches. Therefore, differences in predictive performance may be affected by sampling variability.
+
+Bootstrap resampling is used to assess the uncertainty of RMSE and MAE and to investigate whether the observed performance differences between models are statistically supported.
+
+Because each match contains two team-level observations, resampling is performed at the match level to preserve the dependence between the two observations.
+
+We use 10,000 paired bootstrap replications.
+
+## 11.2 Collect Model Predictions
+
+Predictions from all nine models are collected using the same Euro 2024 test dataset.
+
+```{r goal-bootstrap-predictions}
+
+goal_preds <- list(
+
+  base = base_pred,
+
+  pois = pred_test_pois,
+
+  pois_reg = pred_test_pois_reg,
+
+  cart_anova = p_anova,
+
+  cart_pois = p_pois,
+
+  rf = pred_test_rf,
+
+  xgb_pois = xgb_pois$pred,
+
+  xgb_sq = xgb_sq$pred,
+
+  nn = p_nn
+)
+
+# Verify prediction lengths and valid observations
+
+stopifnot(
+  !anyNA(test$match_id),
+  all(is.finite(test$Goals)),
+  all(lengths(goal_preds) == nrow(test)),
+  all(sapply(goal_preds, function(p) {
+    all(is.finite(p))
+  }))
+)
+
+# Identify unique matches
+
+match_ids <- unique(test$match_id)
+
+# Each match must contain two team-level observations
+
+stopifnot(
+  all(table(test$match_id) == 2)
+)
+
+length(match_ids)
+```
+
+## 11.3 Calculate Match-Level Losses
+
+For each match, squared errors and absolute errors are averaged across the two participating teams.
+
+The match-level mean squared error is defined as:
+
+$$MSE_{m,j}
+=
+\frac{1}{2}
+\sum_{i=1}^{2}
+(y_{ji}-\hat{y}_{m,ji})^2$$
+
+The match-level mean absolute error is defined as:
+
+$$MAE_{m,j}
+=
+\frac{1}{2}
+\sum_{i=1}^{2}
+|y_{ji}-\hat{y}_{m,ji}|$$
+
+where $m$ denotes the model, $j$ denotes the match, and $i$ denotes the team within each match.
+
+```{r goal-bootstrap-losses}
+
+goal_match_loss <- function(pred) {
+
+  pred <- as.numeric(pred)
+
+  data.frame(
+
+    match_id = test$match_id,
+
+    mse = (test$Goals - pred)^2,
+
+    mae = abs(test$Goals - pred)
+
+  ) %>%
+
+    group_by(match_id) %>%
+
+    summarise(
+
+      mse = mean(mse),
+
+      mae = mean(mae),
+
+      .groups = "drop"
+
+    ) %>%
+
+    slice(match(match_ids, match_id))
+}
+
+goal_losses <- lapply(
+  goal_preds,
+  goal_match_loss
+)
+
+# Verify consistent match ordering across models
+
+stopifnot(
+  all(sapply(goal_losses, function(x) {
+    identical(x$match_id, match_ids)
+  }))
+)
+
+head(goal_losses$nn)
+```
+
+## 11.4 Generate Bootstrap Samples
+
+The same matches are sampled with replacement in each bootstrap replication.
+
+Identical bootstrap indices are used across all models to preserve the paired structure of the model comparison.
+
+The bootstrap indices are also reused in the subsequent analysis of match outcome predictions.
+
+```{r shared-bootstrap-sampling}
+
+set.seed(42)
+
+B <- 10000
+
+n <- length(match_ids)
+
+idx <- matrix(
+
+  sample.int(
+    n,
+    size = n * B,
+    replace = TRUE
+  ),
+
+  nrow = n,
+
+  ncol = B
+)
+
+boot_mean <- function(x) {
+
+  stopifnot(length(x) == n)
+
+  colMeans(
+    matrix(
+      x[idx],
+      nrow = n
+    )
+  )
+}
+```
+
+## 11.5 Bootstrap Confidence Intervals
+
+For each bootstrap sample, RMSE and MAE are calculated using the resampled matches.
+
+Since RMSE is a nonlinear transformation of MSE, the square root is applied after averaging the resampled squared errors.
+
+$$RMSE_m^{*(b)}
+=
+\sqrt{
+\frac{1}{n}
+\sum_{j=1}^{n}MSE_{m,j}^{*(b)}
+}$$
+
+$$MAE_m^{*(b)}
+=
+\frac{1}{n}
+\sum_{j=1}^{n}MAE_{m,j}^{*(b)}$$
+
+We construct 95% percentile bootstrap confidence intervals for each model and evaluation metric.
+
+```{r goal-bootstrap-ci}
+
+goal_metrics <- c(
+  "rmse",
+  "mae"
+)
+
+goal_boot_metric <- function(model, metric) {
+
+  if (metric == "rmse") {
+
+    sqrt(
+      boot_mean(
+        goal_losses[[model]]$mse
+      )
+    )
+
+  } else if (metric == "mae") {
+
+    boot_mean(
+      goal_losses[[model]]$mae
+    )
+
+  } else {
+
+    stop("Unknown metric")
+  }
+}
+
+goal_point_metric <- function(model, metric) {
+
+  if (metric == "rmse") {
+
+    sqrt(
+      mean(goal_losses[[model]]$mse)
+    )
+
+  } else if (metric == "mae") {
+
+    mean(goal_losses[[model]]$mae)
+
+  } else {
+
+    stop("Unknown metric")
+  }
+}
+
+goal_ci_table <- do.call(
+
+  rbind,
+
+  lapply(names(goal_losses), function(m) {
+
+    do.call(
+
+      rbind,
+
+      lapply(goal_metrics, function(k) {
+
+        b <- goal_boot_metric(m, k)
+
+        data.frame(
+
+          model = m,
+
+          metric = k,
+
+          estimate = goal_point_metric(m, k),
+
+          lo = unname(
+            quantile(b, 0.025)
+          ),
+
+          hi = unname(
+            quantile(b, 0.975)
+          )
+        )
+      })
+    )
+  })
+)
+
+goal_ci_table
+```
+
+## 11.6 Paired Bootstrap Model Comparison
+
+The differences in predictive performance between models are evaluated using paired bootstrap resampling.
+
+The difference is defined as:
+
+$$\Delta =
+Metric_{model}
+-
+Metric_{reference}$$
+
+where the evaluation metric is either RMSE or MAE.
+
+Interpretation:
+
+- $\Delta < 0$: The evaluated model performs better than the reference model.
+
+- $\Delta > 0$: The reference model performs better.
+
+- A 95% confidence interval containing zero indicates that the bootstrap results do not provide clear evidence of a performance difference.
+
+The variable `prob_better` represents the proportion of bootstrap replications in which the evaluated model achieves a lower prediction error than the reference.
+
+```{r goal-bootstrap-difference}
+
+goal_boot_diff <- function(
+    model,
+    ref,
+    metric
+) {
+
+  b_model <- goal_boot_metric(
+    model,
+    metric
+  )
+
+  b_ref <- goal_boot_metric(
+    ref,
+    metric
+  )
+
+  b_diff <- b_model - b_ref
+
+  data.frame(
+
+    model = model,
+
+    ref = ref,
+
+    metric = metric,
+
+    diff = goal_point_metric(model, metric) -
+      goal_point_metric(ref, metric),
+
+    lo = unname(
+      quantile(b_diff, 0.025)
+    ),
+
+    hi = unname(
+      quantile(b_diff, 0.975)
+    ),
+
+    prob_better = mean(b_diff < 0)
+  )
+}
+```
+
+## 11.7 Comparison Against the Baseline
+
+Each predictive model is compared against the baseline to investigate whether the use of additional predictors and more sophisticated model structures improves predictive performance.
+
+```{r goal-bootstrap-vs-baseline}
+
+goal_vs_base <- do.call(
+
+  rbind,
+
+  lapply(
+
+    setdiff(names(goal_losses), "base"),
+
+    function(m) {
+
+      do.call(
+
+        rbind,
+
+        lapply(
+
+          goal_metrics,
+
+          function(k) {
+
+            goal_boot_diff(
+              m,
+              "base",
+              k
+            )
+          }
+        )
+      )
+    }
+  )
+)
+
+goal_vs_base
+```
+
+## 11.8 Comparison Against the Neural Network
+
+The neural network achieves the lowest Macro CV RMSE and is therefore selected as the reference model.
+
+All other models are compared against the neural network using the same paired bootstrap procedure.
+
+```{r goal-bootstrap-vs-nn}
+
+goal_vs_nn <- do.call(
+
+  rbind,
+
+  lapply(
+
+    setdiff(names(goal_losses), "nn"),
+
+    function(m) {
+
+      do.call(
+
+        rbind,
+
+        lapply(
+
+          goal_metrics,
+
+          function(k) {
+
+            goal_boot_diff(
+              m,
+              "nn",
+              k
+            )
+          }
+        )
+      )
+    }
+  )
+)
+
+goal_vs_nn
+```
+
+## 11.9 Effect of Poisson Regularization
+
+An additional paired comparison is conducted between standard and regularized Poisson regression to assess whether regularization improves out-of-sample predictive performance.
+
+```{r goal-bootstrap-regularization}
+
+goal_reg_vs_pois <- do.call(
+
+  rbind,
+
+  lapply(
+
+    goal_metrics,
+
+    function(k) {
+
+      goal_boot_diff(
+        "pois_reg",
+        "pois",
+        k
+      )
+    }
+  )
+)
+
+goal_reg_vs_pois
+```
+
+```{r}
+
+library(ggplot2)
+
+goal_vs_nn %>%
+  
+  filter(metric == "rmse") %>%
+  
+  ggplot(
+    aes(
+      x = diff,
+      y = reorder(model, diff)
+    )
+  ) +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  
+  geom_errorbarh(
+    aes(
+      xmin = lo,
+      xmax = hi
+    ),
+    height = 0.15,
+    color = "#4472C4"
+  ) +
+  
+  geom_point(
+    size = 2.8,
+    color = "#4472C4"
+  ) +
+  
+  labs(
+    title = "Paired Bootstrap Comparison",
+    subtitle = "Reference model: Neural Network",
+    x = "Difference in RMSE (Model - Neural Network)",
+    y = NULL
+  ) +
+  
+  theme_minimal()
+```
+
+## 11.10 Summary of Findings
+
+The bootstrap analysis provides the following main findings:
+
+- Most predictive models achieve lower observed prediction errors than the baseline, but none significantly outperform it in terms of RMSE or MAE.
+- Although the neural network achieves the lowest Macro CV RMSE, its test RMSE is not significantly different from that of the competing models.
+- Standard and regularized Poisson regression achieve predictive performance comparable to that of more complex machine learning models.
+- Regularization provides marginal improvements over the standard Poisson GLM, but these improvements are not statistically significant.
+- The relatively small Euro 2024 test sample introduces considerable uncertainty into the estimated predictive performance.
+
+Overall, the results provide limited evidence that increasing model complexity substantially improves out-of-sample goal prediction. Traditional statistical models, particularly Poisson regression, remain competitive alternatives to more complex machine learning approaches.
+
+The bootstrap confidence intervals quantify test-set sampling uncertainty conditional on the fitted models. They do not account for uncertainty arising from model training or hyperparameter selection. Furthermore, potential dependence between matches involving the same teams represents an additional limitation.
+
+o## 10.1 From Goal Predictions to Match Outcomes
+
+The previous models predict the expected number of goals for each team.
+
+To obtain probabilities for three possible match outcomes, we use the Skellam distribution.
+
+Assuming two independent Poisson-distributed goal counts,
+
+$$X \sim Poisson(\lambda_1)$$
+
+$$Y \sim Poisson(\lambda_2)$$
+
+the goal difference follows a Skellam distribution:
+
+$$D = X-Y
+\sim Skellam(\lambda_1,\lambda_2)$$
+
+The possible outcomes are:
+
+- Win: $D>0$
+- Draw: $D=0$
+- Loss: $D<0$
+
+## 10.2 Collect Model Predictions
+
+```{r collect-predictions}
+preds <- list(
+
+  base = base_pred,
+
+  pois_1 = pred_test_pois,
+
+  anova = p_anova,
+
+  pois_2 = p_pois,
+
+  rf = pred_test_rf,
+
+  xgb_pois = xgb_pois$pred,
+
+  xgb_sq = xgb_sq$pred
+)
+```
+
+## 10.3 Calculate Match Outcome Probabilities
+
+Each match contains two team-level observations.
+
+The predictions are paired to obtain the expected goals for both teams.
+
+The Skellam distribution is then used to calculate win, draw, and loss probabilities.
+
+```{r skellam-probabilities}
+to_skellam <- function(pred, test) {
+
+  # Ensure positive expected goal values
+  lam <- pmax(
+    as.numeric(pred),
+    0.01
+  )
+
+  data.frame(
+    match_id = test$match_id,
+    goals = test$Goals,
+    lam = lam
+  ) %>%
+
+    group_by(match_id) %>%
+
+    mutate(
+      lam1 = lam,
+
+      # Expected goals of the opponent
+      lam2 = rev(lam),
+
+      diff = goals - rev(goals)
+    ) %>%
+
+    # Retain one observation per match
+    slice(1) %>%
+
+    ungroup() %>%
+
+    mutate(
+
+      p_win = 1 - pskellam(
+        0,
+        lam1,
+        lam2
+      ),
+
+      p_draw = dskellam(
+        0,
+        lam1,
+        lam2
+      ),
+
+      p_loss = pskellam(
+        -1,
+        lam1,
+        lam2
+      ),
+
+      # Observed match outcome
+      # 1 = win, 0 = draw, -1 = loss
+      y = sign(diff)
+    )
+}
+```
+
+```{r}
+#查看每场比赛Win draw lose的概率
+skellam_pois <- to_skellam(
+  preds$pois_1,
+  test
+)
+
+skellam_pois %>%
+  select(match_id, lam1, lam2, p_win, p_draw, p_loss, y) %>%
+  head(10)
+```
+
+```{r}
+#预测了多少场 Win / Draw / Loss
+skellam_pois <- skellam_pois %>%
+  mutate(
+    predicted_outcome = c("Win", "Draw", "Loss")[
+      max.col(
+        cbind(p_win, p_draw, p_loss),
+        ties.method = "first"
+      )
+    ]
+  )
+
+table(skellam_pois$predicted_outcome)
+```
+
+```{r}
+train_outcomes <- train %>%
+  group_by(Year, match_id) %>%
+  mutate(
+    goal_diff = Goals - rev(Goals),
+    actual_outcome = case_when(
+      goal_diff > 0 ~ "Win",
+      goal_diff == 0 ~ "Draw",
+      goal_diff < 0 ~ "Loss"
+    )
+  ) %>%
+  slice(1) %>%
+  ungroup()
+
+# Number of actual outcomes
+table(train_outcomes$actual_outcome)
+
+# Proportions
+prop.table(table(train_outcomes$actual_outcome))
+
+
+train_outcomes %>%
+  count(Year, actual_outcome) %>%
+  group_by(Year) %>%
+  mutate(
+    percentage = round(100 * n / sum(n), 1)
+  ) %>%
+  arrange(Year, actual_outcome)
+```
+
+```{r}
+actual_2024 <- skellam_pois %>%
+  mutate(
+    actual_outcome = case_when(
+      y == 1  ~ "Win",
+      y == 0  ~ "Draw",
+      y == -1 ~ "Loss"
+    )
+  )
+
+table(actual_2024$actual_outcome)
+
+round(prop.table(table(actual_2024$actual_outcome)), 3)
+
+# Actual vs Predicted
+comparison <- data.frame(
+  Outcome = c("Win", "Draw", "Loss"),
+  Actual = as.numeric(table(factor(
+    actual_2024$actual_outcome,
+    levels = c("Win", "Draw", "Loss")
+  ))),
+  Predicted = as.numeric(table(factor(
+    actual_2024$predicted_outcome,
+    levels = c("Win", "Draw", "Loss")
+  )))
+)
+
+comparison
+```
+
+```{r}
+
+library(ggplot2)
+
+# Confusion Matrix: Poisson + Skellam
+
+cm_pois <- table(
+  Actual = factor(
+    actual_2024$actual_outcome,
+    levels = c("Win", "Draw", "Loss")
+  ),
+  Predicted = factor(
+    actual_2024$predicted_outcome,
+    levels = c("Win", "Draw", "Loss")
+  )
+)
+
+# Display confusion matrix
+cm_pois
+
+# Calculate accuracy
+sum(diag(cm_pois)) / sum(cm_pois)
+
+# Convert to dataframe for visualization
+cm_df <- as.data.frame(cm_pois)
+
+cm_df <- as.data.frame(cm_pois)
+
+ggplot(cm_df,
+       aes(x = Predicted, y = Actual, fill = Freq)) +
+  geom_tile(color = "white", linewidth = 1.5) +
+  geom_text(aes(label = Freq),
+            size = 6, fontface = "bold") +
+  scale_fill_gradient(
+    low = "#EAF3E2",
+    high = "#548500"
+  ) +
+  scale_y_discrete(
+    limits = c("Loss", "Draw", "Win")
+  ) +
+  labs(
+    x = "Predicted Outcome",
+    y = "Actual Outcome",
+    fill = "Matches"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+```{r}
+
+# Add Neural Network predictions
+preds[["nn"]] <- p_nn
+
+# Check that predictions match the test dataset
+stopifnot(
+  length(preds[["nn"]]) == nrow(test),
+  all(is.finite(preds[["nn"]]))
+)
+
+# Apply Skellam transformation to all models
+skellam_results <- lapply(
+  preds,
+  function(p) to_skellam(p, test)
+)
+
+# Apply Skellam transformation to all models
+skellam_results <- lapply(
+  preds,
+  function(p) to_skellam(p, test)
+)
+library(dplyr)
+
+outcome_comparison <- lapply(
+  names(skellam_results),
+  function(model_name) {
+    
+    df <- skellam_results[[model_name]]
+    
+    predicted <- c("Win", "Draw", "Loss")[
+      max.col(
+        as.matrix(df[, c("p_win", "p_draw", "p_loss")]),
+        ties.method = "first"
+      )
+    ]
+    
+    counts <- table(
+      factor(predicted, levels = c("Win", "Draw", "Loss"))
+    )
+    
+    data.frame(
+      Model = model_name,
+      Win = as.integer(counts["Win"]),
+      Draw = as.integer(counts["Draw"]),
+      Loss = as.integer(counts["Loss"])
+    )
+  }
+) %>%
+  bind_rows()
+
+outcome_comparison 
+```
+
+```{r}
+library(dplyr)
+
+
+library(skellam)
+
+probs <- skellam_pois %>%
+  mutate(
+    p_win  = 1 - pskellam(0,  lam1, lam2),
+    p_draw = dskellam(0, lam1, lam2),
+    p_loss = pskellam(-1, lam1, lam2)
+  )
+
+mean(probs$p_draw)                       # 模型平均 P(draw)
+mean(probs$diff == 0)                    # 实际平局频率
+
+binom.test(17, 51, p = mean(probs$p_draw))
+```
+
+```{r}
+set.seed(123)
+N <- 10000
+n <- nrow(skellam_pois)
+
+mc_win <- mc_draw <- mc_loss <- numeric(n)
+
+for (i in seq_len(n)) {
+  g1 <- rpois(N, skellam_pois$lam1[i])
+  g2 <- rpois(N, skellam_pois$lam2[i])
+  mc_win[i]  <- mean(g1 > g2)
+  mc_draw[i] <- mean(g1 == g2)
+  mc_loss[i] <- mean(g1 < g2)
+}
+
+mc_probs <- data.frame(mc_win, mc_draw, mc_loss)
+
+cor(mc_probs$mc_draw, probs$p_draw)
+max(abs(mc_probs$mc_draw - probs$p_draw))
+mean(mc_probs$mc_draw)   # 应该约等于 0.245
+```
+
+```{r}
+#定义 Bivariate Poisson 的联合概率函数
+dbp <- function(x, y, l1, l2, l3) {
+  
+  k <- 0:min(x, y)
+  
+  log_terms <-
+    dpois(x - k, l1, log = TRUE) +
+    dpois(y - k, l2, log = TRUE) +
+    dpois(k, l3, log = TRUE)
+  
+  # Log-sum-exp for numerical stability
+  m <- max(log_terms)
+  
+  if (!is.finite(m)) return(m)
+  
+  m + log(sum(exp(log_terms - m)))
+}
+
+#
+pair_matches <- function(pred, data) {
+  
+  stopifnot(length(pred) == nrow(data))
+  
+  res <- data.frame(
+    match_id = data$match_id,
+    goals = data$Goals,
+    mu = pmax(as.numeric(pred), 0.01)
+  )
+  
+  # Check exactly two teams per match
+  stopifnot(all(table(res$match_id) == 2))
+  
+  res %>%
+    group_by(match_id) %>%
+    mutate(
+      goals1 = goals,
+      goals2 = rev(goals),
+      mu1 = mu,
+      mu2 = rev(mu)
+    ) %>%
+    slice(1) %>%
+    ungroup()
+}
+
+#
+estimate_alpha <- function(pred, data) {
+  
+  df <- pair_matches(pred, data)
+  
+  neg_loglik <- function(alpha) {
+    
+    l3 <- alpha * pmin(df$mu1, df$mu2)
+    
+    l1 <- df$mu1 - l3
+    l2 <- df$mu2 - l3
+    
+    ll <- mapply(
+      dbp,
+      x  = df$goals1,
+      y  = df$goals2,
+      l1 = l1,
+      l2 = l2,
+      l3 = l3
+    )
+    
+    -sum(ll)
+  }
+  
+  opt <- optimize(
+    neg_loglik,
+    interval = c(0, 0.999)
+  )
+  
+  # Explicitly consider independence
+  if (neg_loglik(0) <= opt$objective) {
+    return(0)
+  }
+  
+  opt$minimum
+}
+
+#
+to_bp_skellam <- function(pred, test, alpha) {
+  
+  pair_matches(pred, test) %>%
+    mutate(
+      
+      # Shared Poisson component
+      lam3 = alpha * pmin(mu1, mu2),
+      
+      # Adjusted Poisson parameters
+      lam1 = mu1 - lam3,
+      lam2 = mu2 - lam3,
+      
+      # Bivariate Poisson outcome probabilities
+      p_win  = 1 - pskellam(0, lam1, lam2),
+      p_draw = dskellam(0, lam1, lam2),
+      p_loss = pskellam(-1, lam1, lam2),
+      
+      diff = goals1 - goals2,
+      y = sign(diff)
+    )
+}
+```
+
+```{r}
+Filter(function(x) {
+  inherits(
+    get(x, envir = .GlobalEnv),
+    c("glm", "rpart", "ranger",
+      "xgb.Booster", "nnet")
+  )
+}, ls(envir = .GlobalEnv))
+
+names(xgb_pois)
+names(xgb_sq)
+
+ls(pattern = "nn|nnet|neural")
+```
+
+```{r}
+library(dplyr)
+library(skellam)
+
+# =====================================================================
+# BIVARIATE POISSON ANALYSIS
+# =====================================================================
+
+# 1. Training-set predictions
+
+preds_train <- list(
+  
+  base = rep(mean(train$Goals), nrow(train)),
+  
+  pois_1 = predict(
+    model_pois, newdata = train, type = "response"
+  ),
+  
+  anova = predict(
+    final_cart_anova, newdata = train
+  ),
+  
+  pois_2 = predict(
+    final_cart_pois, newdata = train
+  ),
+  
+  rf = predict(
+    final_rf, data = train[, feats]
+  )$predictions,
+  
+  xgb_pois = predict(
+    xgb_pois$fit, as.matrix(train[, feats])
+  ),
+  
+  xgb_sq = predict(
+    xgb_sq$fit, as.matrix(train[, feats])
+  ),
+  
+  nn = pred_nn(final_nn, train)
+)
+
+
+# 2. Test-set predictions
+
+preds <- list(
+  base     = base_pred,
+  pois_1   = pred_test_pois,
+  anova    = p_anova,
+  pois_2   = p_pois,
+  rf       = pred_test_rf,
+  xgb_pois = xgb_pois$pred,
+  xgb_sq   = xgb_sq$pred,
+  nn       = p_nn
+)
+
+
+# Check prediction lengths and values
+
+stopifnot(all(lengths(preds_train) == nrow(train)))
+stopifnot(all(lengths(preds) == nrow(test)))
+
+stopifnot(all(is.finite(unlist(preds_train))))
+stopifnot(all(is.finite(unlist(preds))))
+
+# Check that the prediction methods match the
+# original test predictions
+
+same_pred <- function(a, b) {
+  isTRUE(all.equal(as.numeric(a), as.numeric(b)))
+}
+
+stopifnot(
+  same_pred(predict(model_pois, test,
+                    type = "response"), pred_test_pois),
+  same_pred(predict(xgb_pois$fit,
+                    as.matrix(test[, feats])), xgb_pois$pred),
+  same_pred(predict(xgb_sq$fit,
+                    as.matrix(test[, feats])), xgb_sq$pred),
+  same_pred(pred_nn(final_nn, test), p_nn)
+)
+```
+
+```{r}
+pair_matches <- function(pred, data) {
+  
+  stopifnot(length(pred) == nrow(data))
+  stopifnot(all(is.finite(pred)))
+  
+  df <- data.frame(
+    Year     = data$Year,
+    match_id = data$match_id,
+    goals    = data$Goals,
+    mu       = pmax(as.numeric(pred), 0.01)
+  )
+  
+  stopifnot(!anyNA(df))
+  stopifnot(all(df$goals >= 0))
+  stopifnot(all(df$goals == floor(df$goals)))
+  
+  counts <- df %>%
+    count(Year, match_id)
+  
+  stopifnot(all(counts$n == 2))
+  
+  df %>%
+    group_by(Year, match_id) %>%
+    mutate(
+      goals1 = goals,
+      goals2 = rev(goals),
+      mu1    = mu,
+      mu2    = rev(mu)
+    ) %>%
+    slice(1) %>%
+    ungroup() %>%
+    select(Year, match_id,
+           goals1, goals2, mu1, mu2)
+}
+```
+
+```{r}
+dbp_log <- function(x, y, l1, l2, l3) {
+  
+  k <- 0:min(x, y)
+  
+  log_terms <-
+    dpois(x - k, l1, log = TRUE) +
+    dpois(y - k, l2, log = TRUE) +
+    dpois(k, l3, log = TRUE)
+  
+  # Log-sum-exp for numerical stability
+  m <- max(log_terms)
+  
+  if (!is.finite(m)) return(m)
+  
+  m + log(sum(exp(log_terms - m)))
+}
+
+
+estimate_alpha <- function(pred, data) {
+  
+  df <- pair_matches(pred, data)
+  
+  neg_loglik <- function(alpha) {
+    
+    # Shared Poisson component
+    l3 <- alpha * pmin(df$mu1, df$mu2)
+    
+    # Individual Poisson components
+    l1 <- df$mu1 - l3
+    l2 <- df$mu2 - l3
+    
+    ll <- mapply(
+      dbp_log,
+      x  = df$goals1,
+      y  = df$goals2,
+      l1 = l1,
+      l2 = l2,
+      l3 = l3
+    )
+    
+    -sum(ll)
+  }
+  
+  opt <- optimize(
+    neg_loglik,
+    interval = c(0, 0.999)
+  )
+  
+  # Compare with boundary solutions
+  candidates <- c(0, opt$minimum, 0.999)
+  
+  nll <- sapply(candidates, neg_loglik)
+  
+  candidates[which.min(nll)]
+}
+
+
+# Estimate alpha for all eight models
+
+alphas <- sapply(
+  preds_train,
+  estimate_alpha,
+  data = train
+)
+
+round(alphas, 4)
+```
+
+```{r}
+to_bp_skellam <- function(pred, data, alpha = 0) {
+  
+  stopifnot(alpha >= 0, alpha < 1)
+  
+  pair_matches(pred, data) %>%
+    mutate(
+      
+      # Shared component
+      lam3 = alpha * pmin(mu1, mu2),
+      
+      # Skellam parameters
+      lam1 = mu1 - lam3,
+      lam2 = mu2 - lam3,
+      
+      # Outcome probabilities
+      p_win  = pskellam(
+        0, lam1, lam2, lower.tail = FALSE
+      ),
+      
+      p_draw = dskellam(0, lam1, lam2),
+      
+      p_loss = pskellam(-1, lam1, lam2),
+      
+      # Actual outcome
+      diff = goals1 - goals2,
+      y = sign(diff)
+    )
+}
+
+
+# Independent Poisson: alpha = 0
+
+skellam_res <- lapply(
+  preds,
+  to_bp_skellam,
+  data = test,
+  alpha = 0
+)
+
+
+# Bivariate Poisson: estimated alpha
+
+bp_res <- lapply(names(preds), function(name) {
+  
+  to_bp_skellam(
+    pred = preds[[name]],
+    data = test,
+    alpha = alphas[[name]]
+  )
+  
+})
+
+names(bp_res) <- names(preds)
+
+
+# Check probability sums
+
+for (res in c(skellam_res, bp_res)) {
+  
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+  
+  stopifnot(all(is.finite(P)))
+  stopifnot(all(P >= 0))
+  stopifnot(all(abs(rowSums(P) - 1) < 1e-8))
+}
+```
+
+```{r}
+eval_probs <- function(res) {
+  
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+  
+  Y <- cbind(
+    res$y == 1,
+    res$y == 0,
+    res$y == -1
+  ) * 1
+  
+  p_true <- rowSums(P * Y)
+  
+  cumP <- t(apply(P, 1, cumsum))
+  cumY <- t(apply(Y, 1, cumsum))
+  
+  c(
+    logloss = -mean(log(pmax(p_true, 1e-15))),
+    
+    brier = mean(rowSums((P - Y)^2)),
+    
+    rps = mean(
+      rowSums((cumP - cumY)[, 1:2]^2) / 2
+    ),
+    
+    accuracy = mean(
+      c(1, 0, -1)[
+        max.col(P, ties.method = "first")
+      ] == res$y
+    )
+  )
+}
+
+
+# Independent Poisson results
+
+results_ind <- t(
+  sapply(skellam_res, eval_probs)
+)
+
+
+# Bivariate Poisson results
+
+results_bp <- t(
+  sapply(bp_res, eval_probs)
+)
+
+
+# Compare results
+
+round(results_ind, 4)
+
+round(results_bp, 4)
+
+# Performance differences: BP - Independent
+
+round(results_bp - results_ind, 4)
+```
+
+```{r}
+eval_draw <- function(res) {
+  
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+  
+  pred_class <- c(1, 0, -1)[
+    max.col(P, ties.method = "first")
+  ]
+  
+  actual_draw <- res$y == 0
+  pred_draw   <- pred_class == 0
+  
+  c(
+    actual_draw = sum(actual_draw),
+    
+    expected_draw = sum(res$p_draw),
+    
+    predicted_draw = sum(pred_draw),
+    
+    correct_draw = sum(pred_draw & actual_draw),
+    
+    mean_p_draw = mean(res$p_draw),
+    
+    draw_recall = if (any(actual_draw)) {
+      sum(pred_draw & actual_draw) / sum(actual_draw)
+    } else NA_real_,
+    
+    draw_precision = if (any(pred_draw)) {
+      sum(pred_draw & actual_draw) / sum(pred_draw)
+    } else NA_real_,
+    
+    draw_brier = mean(
+      (res$p_draw - actual_draw)^2
+    )
+  )
+}
+
+
+# Draw analysis for Independent Poisson
+
+draw_ind <- t(
+  sapply(skellam_res, eval_draw)
+)
+
+
+# Draw analysis for Bivariate Poisson
+
+draw_bp <- t(
+  sapply(bp_res, eval_draw)
+)
+
+round(draw_ind, 4)
+
+round(draw_bp, 4)
+```
+
+```{r}
+round(alphas, 4)
+
+round(cbind(
+  Independent = summary(skellam_res$rf$p_draw),
+  Bivariate   = summary(bp_res$rf$p_draw)
+), 4)
+
+
+bp_res$rf %>%
+  mutate(
+    draw_gap = pmax(p_win, p_loss) - p_draw
+  ) %>%
+  arrange(draw_gap) %>%
+  select(
+    match_id,
+    p_win,
+    p_draw,
+    p_loss,
+    draw_gap,
+    y
+  ) %>%
+  head(10)
+```
+
+```{r}
+draw_max <- data.frame(
+  Model = names(bp_res),
+  
+  Independent = sapply(
+    skellam_res, function(x) max(x$p_draw)
+  ),
+  
+  Bivariate = sapply(
+    bp_res, function(x) max(x$p_draw)
+  )
+)
+
+draw_max %>%
+  mutate(
+    Increase = Bivariate - Independent,
+    Below_Threshold = Bivariate < 1/3
+  )
+```
+
+```{r}
+# =====================================================================
+# DIAGONAL-INFLATED BIVARIATE POISSON
+# =====================================================================
+
+estimate_p <- function(pred, data, alpha) {
+  
+  # BP probabilities on training data
+  res <- to_bp_skellam(
+    pred = pred,
+    data = data,
+    alpha = alpha
+  )
+  
+  actual_draw <- as.numeric(res$y == 0)
+  
+  neg_loglik <- function(p) {
+    
+    # Adjusted draw probability
+    prob_draw <- p + (1 - p) * res$p_draw
+    
+    # Probability of non-draw
+    prob_non_draw <- (1 - p) * (1 - res$p_draw)
+    
+    ll <- actual_draw *
+      log(pmax(prob_draw, 1e-15)) +
+      (1 - actual_draw) *
+      log(pmax(prob_non_draw, 1e-15))
+    
+    -sum(ll)
+  }
+  
+  opt <- optimize(
+    neg_loglik,
+    interval = c(0, 0.999)
+  )
+  
+  # Include the boundary solutions
+  candidates <- c(0, opt$minimum, 0.999)
+  
+  nll <- sapply(candidates, neg_loglik)
+  
+  candidates[which.min(nll)]
+}
+
+
+p_inflation <- sapply(names(preds_train), function(name) {
+  
+  estimate_p(
+    pred = preds_train[[name]],
+    data = train,
+    alpha = alphas[[name]]
+  )
+  
+})
+
+round(p_inflation, 4)
+
+
+
+parameter_table <- data.frame(
+  Model = names(preds_train),
+  Alpha = as.numeric(alphas[names(preds_train)]),
+  Inflation_p = as.numeric(p_inflation)
+)
+
+parameter_table %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+
+
+to_dibp <- function(res, p) {
+  
+  stopifnot(p >= 0, p < 1)
+  
+  res %>%
+    mutate(
+      p_win  = (1 - p) * p_win,
+      
+      p_draw = (1 - p) * p_draw + p,
+      
+      p_loss = (1 - p) * p_loss
+    )
+}
+
+
+dibp_res <- lapply(names(bp_res), function(name) {
+  
+  to_dibp(
+    res = bp_res[[name]],
+    p = p_inflation[[name]]
+  )
+  
+})
+
+names(dibp_res) <- names(bp_res)
+
+for (res in dibp_res) {
+  
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+  
+  stopifnot(all(is.finite(P)))
+  stopifnot(all(P >= 0))
+  stopifnot(all(abs(rowSums(P) - 1) < 1e-8))
+}
+
+results_dibp <- t(
+  sapply(dibp_res, eval_probs)
+)
+
+# Independent Poisson
+round(results_ind, 4)
+
+# Bivariate Poisson
+round(results_bp, 4)
+
+# Diagonal-inflated Bivariate Poisson
+round(results_dibp, 4)
+```
+
+```{r}
+# DIBP versus BP
+round(results_dibp - results_bp, 4)
+
+# DIBP versus Independent Poisson
+round(results_dibp - results_ind, 4)
+
+
+comparison_all <- bind_rows(
+  
+  as.data.frame(results_ind) %>%
+    mutate(
+      Model = rownames(results_ind),
+      Method = "Independent"
+    ),
+  
+  as.data.frame(results_bp) %>%
+    mutate(
+      Model = rownames(results_bp),
+      Method = "Bivariate"
+    ),
+  
+  as.data.frame(results_dibp) %>%
+    mutate(
+      Model = rownames(results_dibp),
+      Method = "Diagonal-inflated"
+    )
+  
+) %>%
+  select(Model, Method, everything()) %>%
+  arrange(Model) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+comparison_all
+```
+
+```{r}
+# =====================================================================
+# DRAW-SPECIFIC DECISION THRESHOLD
+# =====================================================================
+
+predict_threshold <- function(res, threshold) {
+  
+  ifelse(
+    res$p_draw >= threshold,
+    0,
+    ifelse(res$p_win >= res$p_loss, 1, -1)
+  )
+}
+
+eval_class <- function(y, pred) {
+  
+  classes <- c(1, 0, -1)
+  
+  recall <- sapply(classes, function(k) {
+    
+    if (sum(y == k) == 0) return(NA_real_)
+    
+    sum(y == k & pred == k) / sum(y == k)
+  })
+  
+  precision <- sapply(classes, function(k) {
+    
+    if (sum(pred == k) == 0) return(0)
+    
+    sum(y == k & pred == k) / sum(pred == k)
+  })
+  
+  f1 <- ifelse(
+    precision + recall == 0,
+    0,
+    2 * precision * recall / (precision + recall)
+  )
+  
+  c(
+    accuracy = mean(y == pred),
+    
+    balanced_accuracy = mean(recall),
+    
+    macro_f1 = mean(f1),
+    
+    win_recall = recall[1],
+    
+    draw_recall = recall[2],
+    
+    loss_recall = recall[3],
+    
+    draw_precision = if (any(pred == 0)) {
+      precision[2]
+    } else NA_real_,
+    
+    predicted_draw = sum(pred == 0),
+    
+    correct_draw = sum(y == 0 & pred == 0)
+  )
+}
+
+
+dibp_train <- lapply(names(preds_train), function(name) {
+  
+  bp <- to_bp_skellam(
+    pred = preds_train[[name]],
+    data = train,
+    alpha = alphas[[name]]
+  )
+  
+  to_dibp(
+    res = bp,
+    p = p_inflation[[name]]
+  )
+  
+})
+
+names(dibp_train) <- names(preds_train)
+
+
+threshold_grid <- seq(
+  0.10, 0.40, by = 0.005
+)
+
+tune_threshold <- function(res,
+                           grid = threshold_grid) {
+  
+  scores <- lapply(grid, function(t) {
+    
+    pred <- predict_threshold(res, t)
+    
+    data.frame(
+      rule = "Threshold",
+      threshold = t,
+      as.list(eval_class(res$y, pred))
+    )
+  })
+  
+  # Include original argmax as a candidate
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+  
+  pred_argmax <- c(1, 0, -1)[
+    max.col(P, ties.method = "first")
+  ]
+  
+  argmax_score <- data.frame(
+    rule = "Argmax",
+    threshold = NA_real_,
+    as.list(eval_class(res$y, pred_argmax))
+  )
+  
+  bind_rows(list(argmax_score), scores)
+}
+
+
+threshold_rf <- tune_threshold(
+  dibp_train$rf
+)
+
+threshold_rf %>%
+  arrange(desc(balanced_accuracy)) %>%
+  head(10)
+
+
+library(ggplot2)
+library(tidyr)
+
+threshold_rf %>%
+  filter(rule == "Threshold") %>%
+  select(
+    threshold,
+    accuracy,
+    balanced_accuracy,
+    macro_f1,
+    draw_recall
+  ) %>%
+  pivot_longer(
+    cols = -threshold,
+    names_to = "Metric",
+    values_to = "Value"
+  ) %>%
+  ggplot(
+    aes(x = threshold,
+        y = Value,
+        colour = Metric)
+  ) +
+  geom_line(linewidth = 0.9) +
+  labs(
+    title = "Draw Threshold Selection",
+    subtitle = "Random Forest — Training data",
+    x = "Draw threshold",
+    y = "Performance",
+    colour = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+```{r}
+threshold_results <- lapply(
+  dibp_train,
+  tune_threshold
+)
+
+best_threshold <- bind_rows(
+  lapply(names(threshold_results), function(name) {
+    
+    threshold_results[[name]] %>%
+      arrange(
+        desc(balanced_accuracy),
+        desc(accuracy)
+      ) %>%
+      slice(1) %>%
+      mutate(Model = name)
+    
+  })
+) %>%
+  select(
+    Model, rule, threshold,
+    balanced_accuracy,
+    macro_f1, accuracy,
+    draw_recall, draw_precision
+  )
+
+best_threshold
+
+
+threshold_test_res <- lapply(
+  names(dibp_res),
+  function(name) {
+    
+    res <- dibp_res[[name]]
+    
+    chosen <- best_threshold %>%
+      filter(Model == name)
+    
+    if (chosen$rule == "Argmax") {
+      
+      P <- as.matrix(
+        res[, c("p_win", "p_draw", "p_loss")]
+      )
+      
+      res$pred_class <- c(1, 0, -1)[
+        max.col(P, ties.method = "first")
+      ]
+      
+    } else {
+      
+      res$pred_class <- predict_threshold(
+        res,
+        chosen$threshold
+      )
+    }
+    
+    res
+  }
+)
+
+names(threshold_test_res) <- names(dibp_res)
+
+results_threshold <- t(
+  sapply(threshold_test_res, function(res) {
+    
+    eval_class(
+      res$y,
+      res$pred_class
+    )
+    
+  })
+)
+
+round(results_threshold, 4)
+
+results_argmax <- t(
+  sapply(dibp_res, function(res) {
+    
+    P <- as.matrix(
+      res[, c("p_win", "p_draw", "p_loss")]
+    )
+    
+    pred <- c(1, 0, -1)[
+      max.col(P, ties.method = "first")
+    ]
+    
+    eval_class(res$y, pred)
+    
+  })
+)
+```
+
+```{r}
+threshold_comparison <- data.frame(
+  
+  Model = names(dibp_res),
+  
+  Threshold = best_threshold$threshold[
+    match(names(dibp_res), best_threshold$Model)
+  ],
+  
+  Accuracy_Argmax =
+    results_argmax[, "accuracy"],
+  
+  Accuracy_Threshold =
+    results_threshold[, "accuracy"],
+  
+  BA_Argmax =
+    results_argmax[, "balanced_accuracy"],
+  
+  BA_Threshold =
+    results_threshold[, "balanced_accuracy"],
+  
+  F1_Argmax =
+    results_argmax[, "macro_f1"],
+  
+  F1_Threshold =
+    results_threshold[, "macro_f1"],
+  
+  Predicted_Draw =
+    results_threshold[, "predicted_draw"],
+  
+  Correct_Draw =
+    results_threshold[, "correct_draw"],
+  
+  Draw_Recall =
+    results_threshold[, "draw_recall"],
+  
+  Draw_Precision =
+    results_threshold[, "draw_precision"]
+  
+) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+threshold_comparison
+```
+
+```{r}
+library(pROC)
+
+eval_draw_auc <- function(res) {
+  
+  roc_obj <- roc(
+    response = as.numeric(res$y == 0),
+    predictor = res$p_draw,
+    levels = c(0, 1),
+    direction = "<",
+    quiet = TRUE
+  )
+  
+  as.numeric(auc(roc_obj))
+}
+
+auc_comparison <- data.frame(
+  Model = names(dibp_res),
+  
+  Independent = sapply(
+    skellam_res, eval_draw_auc
+  ),
+  
+  BP = sapply(
+    bp_res, eval_draw_auc
+  ),
+  
+  DIBP = sapply(
+    dibp_res, eval_draw_auc
+  )
+)
+
+auc_comparison %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+```
+
+```{r}
+predict_rule <- function(res, rule, threshold = NA_real_) {
+  
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+  
+  # 1. Argmax
+  if (rule == "Argmax") {
+    
+    return(
+      c(1, 0, -1)[
+        max.col(P, ties.method = "first")
+      ]
+    )
+  }
+  
+  # 2. Fixed Threshold
+  if (rule == "Fixed") {
+    
+    return(
+      ifelse(
+        res$p_draw >= threshold,
+        0,
+        ifelse(res$p_win >= res$p_loss, 1, -1)
+      )
+    )
+  }
+  
+  # 3. Margin-based Threshold
+  if (rule == "Margin") {
+    
+    return(
+      ifelse(
+        res$p_draw >= pmax(
+          res$p_win,
+          res$p_loss
+        ) - threshold,
+        0,
+        ifelse(res$p_win >= res$p_loss, 1, -1)
+      )
+    )
+  }
+  
+  stop("Unknown rule")
+}
+
+
+tune_threshold <- function(res) {
+  
+  grid <- bind_rows(
+    
+    # Argmax
+    data.frame(
+      rule = "Argmax",
+      threshold = NA_real_
+    ),
+    
+    # Fixed Threshold
+    data.frame(
+      rule = "Fixed",
+      threshold = seq(0.20, 0.40, 0.005)
+    ),
+    
+    # Margin Threshold
+    data.frame(
+      rule = "Margin",
+      threshold = seq(0, 0.20, 0.005)
+    )
+  )
+  
+  results <- lapply(
+    seq_len(nrow(grid)),
+    function(i) {
+      
+      pred <- predict_rule(
+        res,
+        rule = grid$rule[i],
+        threshold = grid$threshold[i]
+      )
+      
+      metrics <- eval_class(
+        res$y,
+        pred
+      )
+      
+      data.frame(
+        rule = grid$rule[i],
+        threshold = grid$threshold[i],
+        t(metrics),
+        check.names = FALSE
+      )
+    }
+  )
+  
+  bind_rows(results)
+}
+
+
+
+threshold_results <- lapply(
+  dibp_train,
+  tune_threshold
+)
+
+best_threshold <- bind_rows(
+  lapply(names(threshold_results), function(name) {
+    
+    threshold_results[[name]] %>%
+      arrange(
+        desc(balanced_accuracy),
+        desc(accuracy)
+      ) %>%
+      slice(1) %>%
+      mutate(Model = name)
+    
+  })
+) %>%
+  select(
+    Model,
+    rule,
+    threshold,
+    balanced_accuracy,
+    macro_f1,
+    accuracy,
+    draw_recall,
+    draw_precision
+  )
+
+best_threshold
+```
+
+```{r}
+threshold_test_res <- lapply(
+  names(dibp_res),
+  function(name) {
+    
+    res <- dibp_res[[name]]
+    
+    chosen <- best_threshold %>%
+      filter(Model == name)
+    
+    stopifnot(nrow(chosen) == 1)
+    
+    res$pred_class <- predict_rule(
+      res,
+      rule = chosen$rule[1],
+      threshold = chosen$threshold[1]
+    )
+    
+    res
+  }
+)
+
+names(threshold_test_res) <- names(dibp_res)
+
+results_threshold <- t(
+  sapply(threshold_test_res, function(res) {
+    
+    eval_class(
+      res$y,
+      res$pred_class
+    )
+    
+  })
+)
+
+round(results_threshold, 4)
+```
+
+```{r}
+results_argmax <- t(
+  sapply(dibp_res, function(res) {
+    
+    pred <- predict_rule(
+      res,
+      rule = "Argmax"
+    )
+    
+    eval_class(
+      res$y,
+      pred
+    )
+    
+  })
+)
+
+round(results_argmax, 4)
+```
+
+```{r}
+comparison <- data.frame(
+  Model = rownames(results_argmax),
+  
+  Rule = best_threshold$rule[
+    match(rownames(results_argmax),
+          best_threshold$Model)
+  ],
+  
+  Threshold = best_threshold$threshold[
+    match(rownames(results_argmax),
+          best_threshold$Model)
+  ],
+  
+  Accuracy_Argmax =
+    results_argmax[, "accuracy"],
+  
+  Accuracy_New =
+    results_threshold[, "accuracy"],
+  
+  Balanced_Argmax =
+    results_argmax[, "balanced_accuracy"],
+  
+  Balanced_New =
+    results_threshold[, "balanced_accuracy"],
+  
+  Draw_Recall_Argmax =
+    results_argmax[, "draw_recall"],
+  
+  Draw_Recall_New =
+    results_threshold[, "draw_recall"]
+)
+
+comparison %>%
+  mutate(
+    Delta_Accuracy =
+      Accuracy_New - Accuracy_Argmax,
+    
+    Delta_Balanced =
+      Balanced_New - Balanced_Argmax
+  ) %>%
+  arrange(desc(Delta_Balanced)) %>%
+  print(row.names = FALSE)
+```
+
+```{r}
+library(ggplot2)
+library(dplyr)
+
+plot_data <- bind_rows(
+  threshold_results,
+  .id = "Model"
+) %>%
+  filter(rule != "Argmax")
+
+ggplot(
+  plot_data,
+  aes(
+    x = threshold,
+    y = balanced_accuracy,
+    color = rule
+  )
+) +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ Model, scales = "free_x") +
+  labs(
+    title = "Decision Threshold Optimization",
+    x = "Threshold",
+    y = "Balanced Accuracy",
+    color = "Decision Rule"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+# 11. Evaluation of Match Outcome Probabilities
+
+## 11.1 Evaluation Metrics
+
+Four metrics are considered:
+
+**Log Loss**
+
+Log Loss measures the quality of predicted probabilities and heavily penalizes confident incorrect predictions.
+
+**Brier Score**
+
+The multiclass Brier Score measures the squared differences between predicted probabilities and observed outcomes.
+
+**Ranked Probability Score (RPS)**
+
+RPS evaluates probabilistic predictions for ordered outcomes by comparing cumulative probabilities.
+
+**Accuracy**
+
+Accuracy measures the proportion of matches for which the most probable outcome matches the observed result.
+
+For Log Loss, Brier Score, and RPS, lower values indicate better predictions.
+
+For Accuracy, higher values indicate better performance.
+
+## 11.2 Evaluation Function
+
+```{r outcome-evaluation}
+eval_probs <- function(res) {
+
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+
+  Y <- cbind(
+    res$y == 1,
+    res$y == 0,
+    res$y == -1
+  ) * 1
+
+  p_true <- rowSums(P * Y)
+
+  cumP <- t(
+    apply(P, 1, cumsum)
+  )
+
+  cumY <- t(
+    apply(Y, 1, cumsum)
+  )
+
+  c(
+
+    logloss = -mean(
+      log(pmax(p_true, 1e-15))
+    ),
+
+    brier = mean(
+      rowSums((P - Y)^2)
+    ),
+
+    rps = mean(
+      rowSums(
+        (cumP - cumY)[, 1:2]^2
+      ) / 2
+    ),
+
+    accuracy = mean(
+      c(1, 0, -1)[
+        max.col(
+          P,
+          ties.method = "first"
+        )
+      ] == res$y
+    )
+  )
+}
+```
+
+## 11.3 Compare Match Outcome Predictions
+
+```{r skellam-comparison}
+skellam_res <- lapply(
+  preds,
+  to_skellam,
+  test = test
+)
+
+results <- t(
+  sapply(
+    skellam_res,
+    eval_probs
+  )
+)
+
+round(results, 4)
+```
+
+# 12. Bootstrap Analysis
+
+## 12.1 Motivation
+
+The Euro 2024 test dataset contains a relatively small number of matches.
+
+Bootstrap resampling is used to assess the uncertainty of performance metrics and compare predictive models.
+
+Because each match is represented by two team-level observations, resampling is performed at the match level.
+
+We use 10,000 bootstrap replications.
+
+## 12.2 Calculate Match-Level Losses
+
+The first step is to calculate the loss for each match and model.
+
+Three proper scoring rules are considered:
+
+- Log Loss
+- Brier Score
+- Ranked Probability Score
+
+```{r bootstrap-losses}
+match_loss <- function(res) {
+
+  P <- as.matrix(
+    res[, c("p_win", "p_draw", "p_loss")]
+  )
+
+  Y <- cbind(
+    res$y == 1,
+    res$y == 0,
+    res$y == -1
+  ) * 1
+
+  p_true <- rowSums(P * Y)
+
+  cumP <- t(
+    apply(P, 1, cumsum)
+  )
+
+  cumY <- t(
+    apply(Y, 1, cumsum)
+  )
+
+  data.frame(
+
+    logloss = -log(
+      pmax(p_true, 1e-15)
+    ),
+
+    brier = rowSums(
+      (P - Y)^2
+    ),
+
+    rps = rowSums(
+      (cumP - cumY)[, 1:2]^2
+    ) / 2
+  )
+}
+
+losses <- lapply(
+  skellam_res,
+  match_loss
+)
+```
+
+## 12.3 Generate Bootstrap Samples
+
+The same bootstrap indices are used for all models.
+
+This paired resampling design preserves the correspondence between predictions made for the same matches.
+
+```{r bootstrap-sampling}
+set.seed(42)
+
+B <- 10000
+
+n <- nrow(losses[[1]])
+
+idx <- matrix(
+  sample(
+    n,
+    n * B,
+    replace = TRUE
+  ),
+  nrow = n
+)
+
+boot_mean <- function(x) {
+
+  colMeans(
+    matrix(
+      x[idx],
+      nrow = n
+    )
+  )
+}
+```
+
+## 12.4 Bootstrap Confidence Intervals
+
+We construct 95% percentile bootstrap confidence intervals for each model and evaluation metric.
+
+```{r bootstrap-ci}
+ci_table <- do.call(
+  rbind,
+
+  lapply(names(losses), function(m) {
+
+    do.call(
+      rbind,
+
+      lapply(
+        c("logloss", "brier", "rps"),
+        function(k) {
+
+          b <- boot_mean(
+            losses[[m]][[k]]
+          )
+
+          data.frame(
+            model = m,
+
+            metric = k,
+
+            mean = mean(
+              losses[[m]][[k]]
+            ),
+
+            lo = unname(
+              quantile(b, 0.025)
+            ),
+
+            hi = unname(
+              quantile(b, 0.975)
+            )
+          )
+        }
+      )
+    )
+  })
+)
+
+ci_table
+```
+
+## 12.5 Paired Bootstrap Model Comparison
+
+We compare each model against a reference model using differences in match-level losses.
+
+The difference is defined as:
+
+$$\Delta =
+Loss_{model}
+-
+Loss_{reference}$$
+
+Interpretation:
+
+- $\Delta < 0$: The evaluated model performs better than the reference.
+- $\Delta > 0$: The reference model performs better.
+- A 95% confidence interval containing zero indicates that the bootstrap results do not provide clear evidence of a performance difference at the corresponding two-sided 5% level.
+
+The `prob_better` variable records the proportion of bootstrap samples in which the evaluated model has a lower average loss.
+
+```{r bootstrap-difference}
+boot_diff <- function(
+    model,
+    ref,
+    metric
+) {
+
+  d <- losses[[model]][[metric]] -
+    losses[[ref]][[metric]]
+
+  b <- boot_mean(d)
+
+  data.frame(
+
+    model = model,
+
+    ref = ref,
+
+    metric = metric,
+
+    diff = mean(d),
+
+    lo = unname(
+      quantile(b, 0.025)
+    ),
+
+    hi = unname(
+      quantile(b, 0.975)
+    ),
+
+    prob_better = mean(b < 0)
+  )
+}
+
+metrics <- c(
+  "logloss",
+  "brier",
+  "rps"
+)
+```
+
+## 12.6 Comparison Against the Baseline
+
+Each predictive model is compared against the baseline.
+
+```{r bootstrap-vs-baseline}
+vs_base <- do.call(
+  rbind,
+
+  lapply(
+    setdiff(names(losses), "base"),
+
+    function(m) {
+
+      do.call(
+        rbind,
+
+        lapply(
+          metrics,
+
+          function(k) {
+            boot_diff(
+              m,
+              "base",
+              k
+            )
+          }
+        )
+      )
+    }
+  )
+)
+
+vs_base
+```
+
+## 12.7 Comparison Against Random Forest
+
+All other models are compared against Random Forest using the same paired bootstrap procedure.
+
+```{r bootstrap-vs-rf}
+vs_rf <- do.call(
+  rbind,
+
+  lapply(
+    setdiff(names(losses), "rf"),
+
+    function(m) {
+
+      do.call(
+        rbind,
+
+        lapply(
+          metrics,
+
+          function(k) {
+            boot_diff(
+              m,
+              "rf",
+              k
+            )
+          }
+        )
+      )
+    }
+  )
+)
+
+vs_rf
+```
+
+# 13. Summary
+
+This analysis develops and evaluates several predictive models for European Championship football matches.
+
+The modeling framework consists of three main stages.
+
+**Stage 1: Goal Prediction**
+
+Different statistical and machine learning methods are trained to predict the number of goals scored by each team.
+
+**Stage 2: Match Outcome Prediction**
+
+Expected goals are converted into win, draw, and loss probabilities using the Skellam distribution.
+
+**Stage 3: Model Comparison and Uncertainty**
+
+The models are evaluated using RMSE, MAE, Log Loss, Brier Score, RPS, and Accuracy.
+
+Bootstrap resampling is used to quantify uncertainty and compare predictive performance.
+
+The final model comparison should consider both predictive accuracy and uncertainty rather than relying only on small differences in point estimates.
